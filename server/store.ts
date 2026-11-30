@@ -432,6 +432,10 @@ function createInitialSeed(): PersistedDatabase {
     },
   ];
 
+  const defaultAppsScriptUrl =
+    process.env.GOOGLE_APPS_SCRIPT_URL?.trim() ||
+    'https://script.google.com/macros/s/AKfycbzmHL1akFaA-gnBDEyxLuSatVFSOr46enVzGBWJBRnIfzP9Pd1emgTgllCALrd6aUXg/exec';
+
   return {
     initialized_auth: false,
     staff_users: [],
@@ -444,14 +448,14 @@ function createInitialSeed(): PersistedDatabase {
     activity_logs,
     audit_logs,
     sheet_sync: {
-      web_app_url: process.env.GOOGLE_APPS_SCRIPT_URL?.trim() || '',
+      web_app_url: defaultAppsScriptUrl,
       sync_secret: process.env.GOOGLE_SHEET_SYNC_SECRET?.trim() || '',
-      auto_sync_enabled: false,
+      auto_sync_enabled: Boolean(defaultAppsScriptUrl),
       auto_sync_interval_sec: 60,
       auto_push_on_change: true,
       last_sync_at: null,
       last_sync_status: 'IDLE',
-      last_sync_message: 'Belum dihubungkan ke Google Apps Script.',
+      last_sync_message: 'Terhubung ke URL Google Apps Script bawaan.',
       history: [],
     },
   };
