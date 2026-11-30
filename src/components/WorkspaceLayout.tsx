@@ -320,7 +320,13 @@ export function WorkspaceLayout({
                 <GoogleSheetSyncView authToken={authToken} onNotify={onNotify} />
               )}
               {activeTab === 'staff' && isAdmin && (
-                <StaffManagementView authToken={authToken} currentUser={user} onNotify={onNotify} />
+                <StaffManagementView
+                  authToken={authToken}
+                  currentUser={user}
+                  sheetSyncSummary={snapshot.sheet_sync_summary}
+                  onNavigate={(tab) => setActiveTab(tab as typeof activeTab)}
+                  onNotify={onNotify}
+                />
               )}
               {activeTab === 'audit' && isAdmin && (
                 <AuditLogView authToken={authToken} onNotify={onNotify} />

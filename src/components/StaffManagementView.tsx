@@ -16,15 +16,29 @@ import {
   XCircle,
 } from 'lucide-react';
 import { ApiError, apiRequest, formatDateTime } from '../lib/api';
-import type { StaffUser } from '../types';
+import type { DashboardSnapshot, StaffUser } from '../types';
+
+interface StaffMutationSyncResult {
+  configured: boolean;
+  synced: boolean;
+  message: string;
+}
 
 interface StaffManagementViewProps {
   authToken: string;
   currentUser: StaffUser;
+  sheetSyncSummary?: DashboardSnapshot['sheet_sync_summary'];
+  onNavigate?: (tab: string) => void;
   onNotify: (severity: 'success' | 'info' | 'warning' | 'danger', message: string) => void;
 }
 
-export function StaffManagementView({ authToken, currentUser, onNotify }: StaffManagementViewProps) {
+export function StaffManagementView({
+  authToken,
+  currentUser,
+  sheetSyncSummary,
+  onNavigate,
+  onNotify,
+}: StaffManagementViewProps) {
   const [staffList, setStaffList] = useState<StaffUser[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -62,7 +76,31 @@ export function StaffManagementView({ authToken, currentUser, onNotify }: StaffM
   useEffect(() => {
     void loadStaff();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authToken]);
+  }, [authToken, sheetSyncSummary?.last_sync_at]);
+
+  function notifyWithSyncFeedback(
+    baseMessage: string,
+    sheetSync?: StaffMutationSyncResult,
+    defaultSeverity: 'success' | 'info' = 'success'
+  ) {
+    if (!sheetSync) {
+      onNotify(defaultSeverity, baseMessage);
+      return;
+    }
+    if (sheetSync.synced) {
+      onNotify(defaultSeverity, `${baseMessage} & tersimpan di Google Sheet (tab staff_users).`);
+    } else if (sheetSync.configured) {
+      onNotify(
+        'warning',
+        `${baseMessage} di server lokal, namun sinkron ke Google Sheet gagal: ${sheetSync.message}`
+      );
+    } else {
+      onNotify(
+        'info',
+        `${baseMessage} di server lokal. Hubungkan URL Apps Script di menu Google Sheet & Script agar otomatis tersimpan ke Google Sheet.`
+      );
+    }
+  }
 
   async function handleCreate(e: FormEvent) {
     e.preventDefault();
@@ -72,18 +110,21 @@ export function StaffManagementView({ authToken, currentUser, onNotify }: StaffM
         .split(',')
         .map((c) => c.trim())
         .filter(Boolean);
-      await apiRequest('/api/admin/staff', {
-        method: 'POST',
-        token: authToken,
-        body: {
-          username,
-          full_name: fullName,
-          role,
-          password,
-          assigned_classes: assignedClasses,
-        },
-      });
-      onNotify('success', `Akun ${role} (${username}) berhasil dibuat.`);
+      const res = await apiRequest<{ staff: StaffUser; sheet_sync?: StaffMutationSyncResult }>(
+        '/api/admin/staff',
+        {
+          method: 'POST',
+          token: authToken,
+          body: {
+            username,
+            full_name: fullName,
+            role,
+            password,
+            assigned_classes: assignedClasses,
+          },
+        }
+      );
+      notifyWithSyncFeedback(`Akun ${role} (${username.trim().toLowerCase()}) berhasil dibuat`, res.sheet_sync);
       setUsername('');
       setFullName('');
       setPassword('');
@@ -98,12 +139,19 @@ export function StaffManagementView({ authToken, currentUser, onNotify }: StaffM
 
   async function handleToggleActive(staff: StaffUser) {
     try {
-      await apiRequest(`/api/admin/staff/${staff.id}`, {
-        method: 'PATCH',
-        token: authToken,
-        body: { active: !staff.active },
-      });
-      onNotify('info', `Akun ${staff.username} ${!staff.active ? 'diaktifkan' : 'dinonaktifkan'}.`);
+      const res = await apiRequest<{ staff: StaffUser; sheet_sync?: StaffMutationSyncResult }>(
+        `/api/admin/staff/${staff.id}`,
+        {
+          method: 'PATCH',
+          token: authToken,
+          body: { active: !staff.active },
+        }
+      );
+      notifyWithSyncFeedback(
+        `Akun ${staff.username} ${!staff.active ? 'diaktifkan' : 'dinonaktifkan'}`,
+        res.sheet_sync,
+        'info'
+      );
       await loadStaff();
     } catch (err) {
       onNotify('danger', err instanceof ApiError ? err.message : 'Gagal mengubah status akun.');
@@ -133,12 +181,18 @@ export function StaffManagementView({ authToken, currentUser, onNotify }: StaffM
 
     setSavingPassword(true);
     try {
-      await apiRequest(`/api/admin/staff/${passwordModalUser.id}`, {
-        method: 'PATCH',
-        token: authToken,
-        body: { password: newPassword.trim() },
-      });
-      onNotify('success', `Kata sandi untuk akun ${passwordModalUser.username} berhasil diperbarui.`);
+      const res = await apiRequest<{ staff: StaffUser; sheet_sync?: StaffMutationSyncResult }>(
+        `/api/admin/staff/${passwordModalUser.id}`,
+        {
+          method: 'PATCH',
+          token: authToken,
+          body: { password: newPassword.trim() },
+        }
+      );
+      notifyWithSyncFeedback(
+        `Kata sandi akun ${passwordModalUser.username} berhasil diperbarui`,
+        res.sheet_sync
+      );
       setPasswordModalUser(null);
       setNewPassword('');
       setConfirmPassword('');
@@ -153,11 +207,18 @@ export function StaffManagementView({ authToken, currentUser, onNotify }: StaffM
     if (!deleteTarget) return;
     setDeleting(true);
     try {
-      await apiRequest(`/api/admin/staff/${deleteTarget.id}`, {
-        method: 'DELETE',
-        token: authToken,
-      });
-      onNotify('info', `Akun ${deleteTarget.role} (${deleteTarget.username}) berhasil dihapus.`);
+      const res = await apiRequest<{ ok: boolean; sheet_sync?: StaffMutationSyncResult }>(
+        `/api/admin/staff/${deleteTarget.id}`,
+        {
+          method: 'DELETE',
+          token: authToken,
+        }
+      );
+      notifyWithSyncFeedback(
+        `Akun ${deleteTarget.role} (${deleteTarget.username}) berhasil dihapus`,
+        res.sheet_sync,
+        'info'
+      );
       setDeleteTarget(null);
       await loadStaff();
     } catch (err) {
@@ -223,18 +284,56 @@ export function StaffManagementView({ authToken, currentUser, onNotify }: StaffM
         </div>
       </div>
 
-      {/* Google Sheet Registration Tip */}
-      <div className="p-4 rounded-xl bg-blue-50/70 border border-blue-200 text-xs text-slate-700 flex items-start gap-2.5 leading-relaxed">
-        <FileSpreadsheet className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
-        <span>
-          <strong>Pendaftaran Akun via Google Sheet:</strong> Tambahkan baris baru pada tab{' '}
-          <code className="font-mono text-blue-900">staff_users</code> dengan kolom{' '}
-          <code className="font-mono text-blue-900">
-            username, full_name, role (ADMIN/PENGAWAS), assigned_classes, active (AKTIF), password (min. 6 karakter)
-          </code>
-          . Saat sinkronisasi berjalan, server otomatis mengenkripsi kata sandi dengan <code className="font-mono">scrypt</code>{' '}
-          dan mengganti kolom sandi di Google Sheet menjadi <code className="font-mono">[TERENKRIPSI]</code> agar tetap aman.
-        </span>
+      {/* Google Sheet Sync Status & Registration Tip */}
+      <div
+        className={`p-4 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-start justify-between gap-3 leading-relaxed ${
+          !sheetSyncSummary?.configured
+            ? 'bg-amber-50/70 border-amber-200 text-slate-700'
+            : sheetSyncSummary.last_sync_status === 'ERROR'
+            ? 'bg-red-50/70 border-red-200 text-slate-700'
+            : 'bg-emerald-50/70 border-emerald-200 text-slate-700'
+        }`}
+      >
+        <div className="flex items-start gap-2.5">
+          <FileSpreadsheet
+            className={`w-4 h-4 shrink-0 mt-0.5 ${
+              !sheetSyncSummary?.configured
+                ? 'text-amber-700'
+                : sheetSyncSummary.last_sync_status === 'ERROR'
+                ? 'text-red-700'
+                : 'text-emerald-700'
+            }`}
+          />
+          <div className="space-y-1">
+            <div className="font-semibold text-slate-900">
+              {!sheetSyncSummary?.configured
+                ? 'Google Sheet Belum Terhubung — Akun Baru Hanya Tersimpan di Server Lokal'
+                : sheetSyncSummary.last_sync_status === 'ERROR'
+                ? 'Sinkronisasi Google Sheet Memerlukan Pembaruan Code.gs'
+                : 'Penyimpanan Langsung ke Google Sheet Aktif (tab staff_users)'}
+            </div>
+            <p>
+              Setiap aksi <strong>Tambah, Ubah Sandi, Aktif/Nonaktif, dan Hapus</strong> akun langsung
+              dikirim ke tab <code className="font-mono text-blue-900">staff_users</code> di Google Sheet
+              beserta hash sandi terenkripsi (<code className="font-mono">password_hash</code>) sehingga
+              aman dan tetap sinkron dua arah.
+              {sheetSyncSummary?.last_sync_at && (
+                <span className="ml-1.5 font-mono text-[11px] text-slate-500">
+                  (Sinkron terakhir: {formatDateTime(sheetSyncSummary.last_sync_at)})
+                </span>
+              )}
+            </p>
+          </div>
+        </div>
+        {(!sheetSyncSummary?.configured || sheetSyncSummary.last_sync_status === 'ERROR') && onNavigate && (
+          <button
+            type="button"
+            onClick={() => onNavigate('sheet-sync')}
+            className="px-3 py-1.5 rounded-lg bg-[#0B1F3A] hover:bg-blue-900 text-white text-xs font-semibold whitespace-nowrap self-start"
+          >
+            {sheetSyncSummary?.configured ? 'Salin Code.gs Terbaru →' : 'Atur Google Sheet →'}
+          </button>
+        )}
       </div>
 
       {/* Add Staff Form */}

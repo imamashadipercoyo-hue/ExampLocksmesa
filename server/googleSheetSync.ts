@@ -34,6 +34,7 @@ export class GoogleSheetSyncService {
   private intervalTimer: ReturnType<typeof setInterval> | null = null;
   private pushDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private isSyncing = false;
+  private pendingFullPush: string | null = null;
   private onAfterSync?: () => void;
 
   public start(onAfterSync: () => void) {
@@ -63,9 +64,158 @@ export class GoogleSheetSyncService {
     }
   }
 
+  private buildStaffSheetRows() {
+    return store.getState().staff_users.map((u) => ({
+      id: u.id,
+      username: u.username,
+      full_name: u.full_name,
+      role: u.role,
+      assigned_classes: u.assigned_classes.join(', '),
+      active: u.active ? 'AKTIF' : 'NONAKTIF',
+      password: '[TERENKRIPSI]',
+      password_hash: u.password_hash,
+      created_at: u.created_at,
+    }));
+  }
+
+  private async waitForIdle(maxWaitMs = 10000): Promise<boolean> {
+    const start = Date.now();
+    while (this.isSyncing && Date.now() - start < maxWaitMs) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    return !this.isSyncing;
+  }
+
   public async syncBidirectional(triggeredBy: string) {
     await this.pullMasterData(triggeredBy);
     await this.pushAll(triggeredBy);
+  }
+
+  /**
+   * Immediately persists staff_users (+ audit_logs) directly to Google Sheet
+   * whenever an Admin creates, updates, changes password, toggles, or deletes a staff account.
+   */
+  public async pushStaffUsers(
+    triggeredBy: string
+  ): Promise<{ ok: boolean; configured: boolean; message: string; records: number }> {
+    const state = store.getState();
+    const cfg = state.sheet_sync;
+    if (!cfg.web_app_url) {
+      return {
+        ok: false,
+        configured: false,
+        message: 'URL Google Apps Script belum dikonfigurasi.',
+        records: 0,
+      };
+    }
+    const check = validateAppsScriptUrl(cfg.web_app_url);
+    if (!check.valid) {
+      return {
+        ok: false,
+        configured: true,
+        message: check.error || 'URL Apps Script tidak valid.',
+        records: 0,
+      };
+    }
+
+    const idle = await this.waitForIdle(10000);
+    if (!idle) {
+      this.pendingFullPush = triggeredBy;
+      return {
+        ok: false,
+        configured: true,
+        message: 'Sinkronisasi lain sedang berlangsung; pembaruan akun dijadwalkan ulang.',
+        records: 0,
+      };
+    }
+
+    this.isSyncing = true;
+    const nowIso = new Date().toISOString();
+    try {
+      const staffRows = this.buildStaffSheetRows();
+      const payload = {
+        action: 'push',
+        secret: cfg.sync_secret || '',
+        data: {
+          staff_users: staffRows,
+          audit_logs: state.audit_logs.slice(0, 200),
+        },
+      };
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15000);
+
+      const response = await fetch(check.normalized, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        redirect: 'follow',
+        signal: controller.signal,
+      });
+      clearTimeout(timeout);
+
+      const text = await response.text();
+      let parsed: { ok?: boolean; error?: string; counts?: Record<string, number> } = {};
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new Error('Respons Apps Script bukan JSON valid. Pastikan Web App di-deploy dengan akses Anyone.');
+      }
+
+      if (!response.ok || parsed.ok === false) {
+        throw new Error(parsed.error || `HTTP ${response.status}`);
+      }
+
+      if (parsed.counts && typeof parsed.counts.staff_users !== 'number') {
+        throw new Error(
+          'Apps Script yang terpasang di Google Sheet masih versi lama (belum mendukung tab staff_users). Salin ulang Code.gs terbaru di menu Google Sheet & Script lalu Deploy ulang sebagai New version.'
+        );
+      }
+
+      cfg.last_sync_at = nowIso;
+      cfg.last_sync_status = 'SUCCESS';
+      cfg.last_sync_message = `Berhasil menyimpan ${staffRows.length} akun Pengawas & Admin ke tab staff_users Google Sheet.`;
+      cfg.history.unshift({
+        id: `syn-${crypto.randomUUID().slice(0, 8)}`,
+        direction: 'PUSH',
+        status: 'SUCCESS',
+        message: cfg.last_sync_message,
+        records_affected: staffRows.length,
+        triggered_by: triggeredBy,
+        created_at: nowIso,
+      });
+      cfg.history = cfg.history.slice(0, 30);
+
+      store.save(false);
+      this.onAfterSync?.();
+
+      return { ok: true, configured: true, message: cfg.last_sync_message, records: staffRows.length };
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'Gagal menghubungi Google Apps Script.';
+      cfg.last_sync_at = nowIso;
+      cfg.last_sync_status = 'ERROR';
+      cfg.last_sync_message = `Gagal simpan akun ke Google Sheet: ${errMsg}`;
+      cfg.history.unshift({
+        id: `syn-${crypto.randomUUID().slice(0, 8)}`,
+        direction: 'PUSH',
+        status: 'ERROR',
+        message: cfg.last_sync_message,
+        records_affected: 0,
+        triggered_by: triggeredBy,
+        created_at: nowIso,
+      });
+      cfg.history = cfg.history.slice(0, 30);
+      store.save(false);
+      this.onAfterSync?.();
+      return { ok: false, configured: true, message: errMsg, records: 0 };
+    } finally {
+      this.isSyncing = false;
+      if (this.pendingFullPush) {
+        const nextTrigger = this.pendingFullPush;
+        this.pendingFullPush = null;
+        void this.pushAll(nextTrigger);
+      }
+    }
   }
 
   public async pushAll(triggeredBy: string): Promise<{ ok: boolean; message: string; records: number }> {
@@ -79,22 +229,14 @@ export class GoogleSheetSyncService {
       return { ok: false, message: check.error || 'URL tidak valid.', records: 0 };
     }
     if (this.isSyncing) {
-      return { ok: false, message: 'Proses sinkronisasi lain sedang berjalan.', records: 0 };
+      this.pendingFullPush = triggeredBy;
+      return { ok: false, message: 'Proses sinkronisasi lain sedang berjalan; dijadwalkan ulang otomatis.', records: 0 };
     }
 
     this.isSyncing = true;
     const nowIso = new Date().toISOString();
     try {
-      const sanitizedStaffUsers = state.staff_users.map((u) => ({
-        id: u.id,
-        username: u.username,
-        full_name: u.full_name,
-        role: u.role,
-        assigned_classes: u.assigned_classes.join(', '),
-        active: u.active ? 'AKTIF' : 'NONAKTIF',
-        password: '[TERENKRIPSI]',
-        created_at: u.created_at,
-      }));
+      const sanitizedStaffUsers = this.buildStaffSheetRows();
 
       const payload = {
         action: 'push',
@@ -134,6 +276,13 @@ export class GoogleSheetSyncService {
 
       if (!response.ok || parsed.ok === false) {
         throw new Error(parsed.error || `HTTP ${response.status}`);
+      }
+
+      const missingStaffTab = parsed.counts && typeof parsed.counts.staff_users !== 'number';
+      if (missingStaffTab) {
+        throw new Error(
+          'Apps Script di Google Sheet masih versi lama (belum ada tab staff_users & majors). Salin ulang Code.gs terbaru di menu Google Sheet & Script lalu pilih Deploy -> Manage deployments -> Edit -> New version.'
+        );
       }
 
       const totalRecords =
@@ -186,6 +335,11 @@ export class GoogleSheetSyncService {
       return { ok: false, message: errMsg, records: 0 };
     } finally {
       this.isSyncing = false;
+      if (this.pendingFullPush) {
+        const nextTrigger = this.pendingFullPush;
+        this.pendingFullPush = null;
+        void this.pushAll(nextTrigger);
+      }
     }
   }
 
@@ -345,17 +499,18 @@ export class GoogleSheetSyncService {
         mergedCount++;
       }
 
+      const scryptHashPattern = /^[a-f0-9]{32}:[a-f0-9]{128}$/i;
       let ingestedPlaintextStaffPassword = false;
       const incomingStaff = parsed.data?.staff_users || [];
       for (const row of incomingStaff) {
         const username = String(row.username ?? '').trim().toLowerCase();
-        const fullName = String(row.full_name ?? '').trim();
+        const fullName = String(row.full_name ?? row.nama_lengkap ?? row.nama ?? '').trim();
         if (!username || !fullName || !/^[a-z0-9._-]{3,40}$/.test(username)) continue;
 
-        const rawRole = String(row.role ?? 'PENGAWAS').trim().toUpperCase();
+        const rawRole = String(row.role ?? row.peran ?? 'PENGAWAS').trim().toUpperCase();
         const role: 'ADMIN' | 'PENGAWAS' = rawRole === 'ADMIN' ? 'ADMIN' : 'PENGAWAS';
 
-        const rawClasses = String(row.assigned_classes ?? '').trim();
+        const rawClasses = String(row.assigned_classes ?? row.kelas ?? '').trim();
         const assignedClasses = rawClasses
           ? rawClasses
               .split(',')
@@ -363,15 +518,18 @@ export class GoogleSheetSyncService {
               .filter(Boolean)
           : [];
 
-        const rawActive = String(row.active ?? 'AKTIF').trim().toUpperCase();
+        const rawActive = String(row.active ?? row.status ?? 'AKTIF').trim().toUpperCase();
         const active =
           rawActive !== 'FALSE' && rawActive !== 'NONAKTIF' && rawActive !== '0' && rawActive !== 'TIDAK';
 
-        const rawPassword = String(row.password ?? '').trim();
+        const rawPassword = String(row.password ?? row.sandi ?? row.kata_sandi ?? '').trim();
         const hasNewPassword =
           rawPassword.length >= 6 &&
           rawPassword !== '[TERENKRIPSI]' &&
           rawPassword.toUpperCase() !== '[ENCRYPTED]';
+
+        const rawHash = String(row.password_hash ?? '').trim();
+        const hasValidHash = scryptHashPattern.test(rawHash);
 
         const existing = state.staff_users.find((u) => u.username.toLowerCase() === username);
         if (existing) {
@@ -390,10 +548,12 @@ export class GoogleSheetSyncService {
           if (hasNewPassword) {
             existing.password_hash = hashPassword(rawPassword);
             ingestedPlaintextStaffPassword = true;
+          } else if (hasValidHash && existing.password_hash !== rawHash) {
+            existing.password_hash = rawHash;
           }
           mergedCount++;
-        } else if (hasNewPassword) {
-          // Only create brand-new staff accounts from sheet if a valid initial password (>=6 chars) is provided
+        } else if (hasNewPassword || hasValidHash) {
+          // Create new staff accounts from Sheet using either plaintext initial password or valid scrypt hash
           state.staff_users.push({
             id: String(row.id || `stf-${crypto.randomUUID().slice(0, 8)}`),
             username,
@@ -401,11 +561,13 @@ export class GoogleSheetSyncService {
             role,
             assigned_classes: assignedClasses,
             active,
-            password_hash: hashPassword(rawPassword),
+            password_hash: hasNewPassword ? hashPassword(rawPassword) : rawHash,
             created_at: String(row.created_at || nowIso),
           });
           state.initialized_auth = true;
-          ingestedPlaintextStaffPassword = true;
+          if (hasNewPassword) {
+            ingestedPlaintextStaffPassword = true;
+          }
           mergedCount++;
         }
       }
@@ -430,10 +592,10 @@ export class GoogleSheetSyncService {
       store.save(false);
       this.onAfterSync?.();
 
-      // Immediately replace any plaintext password typed in Google Sheet with [TERENKRIPSI]
+      // Immediately replace any plaintext password typed in Google Sheet with [TERENKRIPSI] + password_hash
       if (ingestedPlaintextStaffPassword) {
         this.isSyncing = false;
-        await this.pushAll(`${triggeredBy} (Masking Sandi Staff)`);
+        await this.pushStaffUsers(`${triggeredBy} (Enkripsi & Masking Sandi Staff)`);
       }
 
       return { ok: true, message: cfg.last_sync_message, records: mergedCount };
@@ -457,6 +619,11 @@ export class GoogleSheetSyncService {
       return { ok: false, message: errMsg, records: 0 };
     } finally {
       this.isSyncing = false;
+      if (this.pendingFullPush) {
+        const nextTrigger = this.pendingFullPush;
+        this.pendingFullPush = null;
+        void this.pushAll(nextTrigger);
+      }
     }
   }
 }

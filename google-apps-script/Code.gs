@@ -32,7 +32,7 @@
  */
 
 var SHEET_SCHEMAS = {
-  staff_users: ['id', 'username', 'full_name', 'role', 'assigned_classes', 'active', 'password', 'created_at'],
+  staff_users: ['id', 'username', 'full_name', 'role', 'assigned_classes', 'active', 'password', 'password_hash', 'created_at'],
   majors: ['id', 'kode', 'nama_jurusan', 'status', 'updated_at'],
   students: ['id', 'nis', 'nama', 'kelas', 'jurusan', 'status', 'updated_at'],
   exams: ['id', 'nama_ujian', 'mata_pelajaran', 'kelas', 'tanggal', 'jam_mulai', 'jam_selesai', 'durasi', 'google_form_url', 'status', 'created_at', 'updated_at'],
@@ -53,6 +53,7 @@ var TEXT_ONLY_COLUMNS = {
   kode: true,
   username: true,
   password: true,
+  password_hash: true,
   code: true,
   tanggal: true,
   jam_mulai: true,

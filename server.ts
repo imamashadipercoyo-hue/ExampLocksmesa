@@ -1139,11 +1139,14 @@ async function createAppServer() {
     res.json({ staff });
   });
 
-  app.post('/api/admin/staff', requireStaff(['ADMIN']), (req: AuthRequest, res) => {
+  app.post('/api/admin/staff', requireStaff(['ADMIN']), async (req: AuthRequest, res) => {
     const { username, full_name, role, password, assigned_classes } = req.body ?? {};
     const cleanUsername = String(username ?? '').trim().toLowerCase();
-    if (!cleanUsername || !full_name || typeof password !== 'string' || password.trim().length < 6) {
-      return res.status(400).json({ error: 'Username, nama lengkap, dan kata sandi (min 6 karakter) wajib diisi.' });
+    if (!cleanUsername || !/^[a-z0-9._-]{3,40}$/.test(cleanUsername)) {
+      return res.status(400).json({ error: 'Username harus 3–40 karakter (huruf, angka, titik, garis bawah, atau tanda hubung).' });
+    }
+    if (!full_name || typeof password !== 'string' || password.trim().length < 6) {
+      return res.status(400).json({ error: 'Nama lengkap dan kata sandi (min 6 karakter) wajib diisi.' });
     }
     const state = store.getState();
     if (state.staff_users.some((u) => u.username.toLowerCase() === cleanUsername)) {
@@ -1163,7 +1166,9 @@ async function createAppServer() {
     };
     state.staff_users.push(newStaff);
     store.addAudit('staff_upsert', req.staff!.full_name, 'ADMIN', newStaff.id, `Menambahkan akun ${newStaff.role} (${newStaff.username})`);
-    store.save(true);
+    store.save(false);
+
+    const sheetSync = await sheetSyncService.pushStaffUsers(`${req.staff!.full_name} (Tambah Akun ${newStaff.username})`);
     broadcastDashboardUpdate('staff:created');
 
     res.status(201).json({
@@ -1176,10 +1181,15 @@ async function createAppServer() {
         active: newStaff.active,
         created_at: newStaff.created_at,
       },
+      sheet_sync: {
+        configured: sheetSync.configured,
+        synced: sheetSync.ok,
+        message: sheetSync.message,
+      },
     });
   });
 
-  app.patch('/api/admin/staff/:id', requireStaff(['ADMIN']), (req: AuthRequest, res) => {
+  app.patch('/api/admin/staff/:id', requireStaff(['ADMIN']), async (req: AuthRequest, res) => {
     const found = store.getState().staff_users.find((u) => u.id === req.params.id);
     if (!found) return res.status(404).json({ error: 'Akun staff tidak ditemukan.' });
     const { full_name, active, assigned_classes, password } = req.body ?? {};
@@ -1187,6 +1197,14 @@ async function createAppServer() {
     if (typeof active === 'boolean') {
       if (found.id === req.staff?.id && !active) {
         return res.status(400).json({ error: 'Anda tidak dapat menonaktifkan akun Anda sendiri.' });
+      }
+      if (found.role === 'ADMIN' && !active) {
+        const remainingActiveAdmins = store.getState().staff_users.filter(
+          (u) => u.id !== found.id && u.role === 'ADMIN' && u.active
+        );
+        if (remainingActiveAdmins.length === 0) {
+          return res.status(400).json({ error: 'Minimal harus tersisa satu akun Admin yang aktif.' });
+        }
       }
       found.active = active;
     }
@@ -1204,7 +1222,9 @@ async function createAppServer() {
         ? `Mengubah kata sandi akun ${found.role} (${found.username})`
         : `Memperbarui akun ${found.role} (${found.username})`;
     store.addAudit('staff_upsert', req.staff!.full_name, 'ADMIN', found.id, actionSummary);
-    store.save(true);
+    store.save(false);
+
+    const sheetSync = await sheetSyncService.pushStaffUsers(`${req.staff!.full_name} (Update Akun ${found.username})`);
     broadcastDashboardUpdate('staff:updated');
 
     res.json({
@@ -1217,10 +1237,15 @@ async function createAppServer() {
         active: found.active,
         created_at: found.created_at,
       },
+      sheet_sync: {
+        configured: sheetSync.configured,
+        synced: sheetSync.ok,
+        message: sheetSync.message,
+      },
     });
   });
 
-  app.delete('/api/admin/staff/:id', requireStaff(['ADMIN']), (req: AuthRequest, res) => {
+  app.delete('/api/admin/staff/:id', requireStaff(['ADMIN']), async (req: AuthRequest, res) => {
     const state = store.getState();
     const idx = state.staff_users.findIndex((u) => u.id === req.params.id);
     if (idx === -1) {
@@ -1247,9 +1272,18 @@ async function createAppServer() {
       target.id,
       `Menghapus akun ${target.role} (${target.username})`
     );
-    store.save(true);
+    store.save(false);
+
+    const sheetSync = await sheetSyncService.pushStaffUsers(`${req.staff!.full_name} (Hapus Akun ${target.username})`);
     broadcastDashboardUpdate('staff:deleted');
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      sheet_sync: {
+        configured: sheetSync.configured,
+        synced: sheetSync.ok,
+        message: sheetSync.message,
+      },
+    });
   });
 
   app.get('/api/admin/audit-logs', requireStaff(['ADMIN']), (_req, res) => {
