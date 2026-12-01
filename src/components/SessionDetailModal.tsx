@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, Copy, KeyRound, Lock, ShieldAlert, Unlock, X } from 'lucide-react';
+import { CheckCircle2, Lock, ShieldAlert, Unlock, X } from 'lucide-react';
 import { ApiError, apiRequest, formatDateTime, formatTime } from '../lib/api';
 import type { ActivityLog, Exam, ExamSession, Student, TokenRecord, Violation } from '../types';
 import { formatViolationLabel, SessionStatusText, TokenStatusText } from './StatusIndicator';
@@ -29,12 +29,10 @@ export function SessionDetailModal({
   const [loading, setLoading] = useState(false);
   const [detail, setDetail] = useState<SessionDetailResponse | null>(null);
   const [error, setError] = useState('');
-  const [expiryMinutes, setExpiryMinutes] = useState(30);
   const [unlocking, setUnlocking] = useState(false);
+  const [unlockedSuccess, setUnlockedSuccess] = useState(false);
   const [locking, setLocking] = useState(false);
   const [lockReason, setLockReason] = useState('');
-  const [issuedToken, setIssuedToken] = useState<TokenRecord | null>(null);
-  const [copied, setCopied] = useState(false);
 
   const fetchDetail = async (id: string) => {
     setLoading(true);
@@ -54,10 +52,10 @@ export function SessionDetailModal({
   useEffect(() => {
     if (!sessionId) {
       setDetail(null);
-      setIssuedToken(null);
+      setUnlockedSuccess(false);
       return;
     }
-    setIssuedToken(null);
+    setUnlockedSuccess(false);
     void fetchDetail(sessionId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
@@ -68,19 +66,19 @@ export function SessionDetailModal({
     if (!sessionId) return;
     setUnlocking(true);
     setError('');
+    setUnlockedSuccess(false);
     try {
-      const res = await apiRequest<{ token: TokenRecord; session: ExamSession }>(
+      await apiRequest<{ session: ExamSession; unlocked: boolean }>(
         `/api/sessions/${sessionId}/unlock`,
         {
           method: 'POST',
           token: authToken,
-          body: { expiry_minutes: expiryMinutes },
         }
       );
-      setIssuedToken(res.token);
+      setUnlockedSuccess(true);
       onNotify(
         'success',
-        `Token baru ${res.token.code} berhasil diterbitkan khusus untuk ${detail?.student?.nama || 'peserta'}.`
+        `Kunci ujian ${detail?.student?.nama || 'peserta'} berhasil dibuka! Siswa dapat langsung melanjutkan ujian tanpa token baru.`
       );
       await fetchDetail(sessionId);
     } catch (err) {
@@ -94,6 +92,7 @@ export function SessionDetailModal({
     if (!sessionId) return;
     setLocking(true);
     setError('');
+    setUnlockedSuccess(false);
     try {
       await apiRequest<{ session: ExamSession }>(`/api/sessions/${sessionId}/force-lock`, {
         method: 'POST',
@@ -113,28 +112,21 @@ export function SessionDetailModal({
     }
   }
 
-  function handleCopy(code: string) {
-    navigator.clipboard.writeText(code).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    });
-  }
-
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-4">
-      <div className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden">
+    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-4">
+      <div className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
         {/* Header */}
-        <div className="bg-[#0B1F3A] text-white px-6 py-4 flex items-center justify-between gap-4 shrink-0">
+        <div className="bg-[#0B1F3A] text-white px-5 sm:px-6 py-4 flex items-center justify-between gap-4 shrink-0">
           <div>
             <h2 className="text-base font-bold">Detail Peserta & Buka Kunci Ujian</h2>
             <p className="text-xs text-blue-200 mt-0.5">
-              Pemeriksaan log pelanggaran serta penerbitan token baru khusus siswa
+              Pemeriksaan log pelanggaran serta buka kunci langsung agar siswa dapat melanjutkan ujian
             </p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-blue-200 hover:text-white hover:bg-white/10 transition-colors"
+            className="min-h-[40px] min-w-[40px] rounded-lg text-blue-200 hover:text-white hover:bg-white/10 transition-colors flex items-center justify-center"
             aria-label="Tutup detail"
           >
             <X className="w-5 h-5" />
@@ -142,11 +134,13 @@ export function SessionDetailModal({
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+        <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-6">
           {loading && !detail ? (
             <div className="py-12 text-center text-sm text-slate-500">Memuat data peserta...</div>
           ) : error && !detail ? (
-            <div className="p-4 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">{error}</div>
+            <div className="p-4 rounded-lg bg-red-50 border border-red-200 text-sm text-red-700">
+              {error}
+            </div>
           ) : detail ? (
             <>
               {error && (
@@ -170,8 +164,10 @@ export function SessionDetailModal({
                 <div className="flex flex-col sm:items-end justify-center gap-1.5">
                   <SessionStatusText status={detail.session.status} />
                   <div className="text-xs text-slate-600 tabular-nums">
-                    Pelanggaran: <strong className="font-mono text-slate-900">{detail.session.violation_count}</strong> ·
-                    Buka Kunci: <strong className="font-mono text-slate-900">{detail.session.unlocked_count}x</strong>
+                    Pelanggaran:{' '}
+                    <strong className="font-mono text-slate-900">{detail.session.violation_count}/3</strong> ·
+                    Buka Kunci:{' '}
+                    <strong className="font-mono text-slate-900">{detail.session.unlocked_count}x</strong>
                   </div>
                   <div className="text-xs text-slate-500 font-mono tabular-nums">
                     Mulai: {formatTime(detail.session.started_at)}
@@ -179,36 +175,65 @@ export function SessionDetailModal({
                 </div>
               </div>
 
-              {/* Newly Issued Token Callout */}
-              {issuedToken && (
-                <div className="p-5 rounded-xl bg-emerald-50 border border-emerald-300 space-y-3">
-                  <div className="flex items-center justify-between gap-4">
-                    <div className="flex items-center gap-2 text-emerald-900 font-bold text-sm">
-                      <KeyRound className="w-4 h-4" />
-                      Token Baru Berhasil Diterbitkan
+              {/* Direct Unlock Success Callout */}
+              {unlockedSuccess && (
+                <div className="p-4 rounded-xl bg-emerald-50 border border-emerald-300 flex items-start gap-3">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <div className="text-sm font-bold text-emerald-900">
+                      Kunci Ujian Berhasil Dibuka Secara Langsung
                     </div>
-                    <span className="text-xs text-emerald-800 font-mono">
-                      Berlaku s/d {formatTime(issuedToken.expires_at)}
-                    </span>
+                    <p className="text-xs text-emerald-800 leading-relaxed">
+                      Sesi <strong>{detail.student?.nama}</strong> kini berstatus <strong>Aktif</strong> dengan
+                      hitungan pelanggaran direset ke <strong>0/3</strong>. Layar siswa terbuka otomatis untuk
+                      melanjutkan ujian tanpa perlu memasukkan token lagi.
+                    </p>
                   </div>
-                  <div className="flex items-center justify-between gap-3 bg-white border border-emerald-200 rounded-lg px-4 py-3">
-                    <code className="text-xl font-mono font-bold tracking-widest text-[#0B1F3A]">
-                      {issuedToken.code}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() => handleCopy(issuedToken.code)}
-                      className="px-3 py-1.5 rounded-md bg-[#0B1F3A] hover:bg-blue-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
-                    >
-                      {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      {copied ? 'Tersalin' : 'Salin Token'}
-                    </button>
+                </div>
+              )}
+
+              {/* Direct 1-Click Unlock Action Box */}
+              {detail.session.status !== 'COMPLETED' && (
+                <div
+                  className={`p-4 rounded-xl border flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-4 ${
+                    detail.session.status === 'LOCKED'
+                      ? 'bg-emerald-50/70 border-emerald-300'
+                      : 'bg-slate-50 border-slate-200'
+                  }`}
+                >
+                  <div className="space-y-1">
+                    <div className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                      {detail.session.status === 'LOCKED' ? (
+                        <Lock className="w-4 h-4 text-red-600" />
+                      ) : (
+                        <Unlock className="w-4 h-4 text-emerald-700" />
+                      )}
+                      Buka Kunci & Izinkan Lanjutkan Ujian (Tanpa Token Baru)
+                    </div>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Cukup tekan tombol <strong>Buka Kunci</strong>. Sesi siswa langsung terbuka secara
+                      realtime, pelanggaran direset menjadi 0/3, dan siswa dapat langsung melanjutkan ujian tanpa
+                      memasukkan token lagi.
+                    </p>
                   </div>
-                  <p className="text-xs text-emerald-900">
-                    Token lama otomatis <strong>INVALID</strong>. Token baru ini hanya dapat dipakai oleh{' '}
-                    <strong>{detail.student?.nama}</strong> ({detail.student?.nis}). Diterbitkan oleh{' '}
-                    <strong>{issuedToken.issued_by}</strong> pada {formatDateTime(issuedToken.issued_at)}.
-                  </p>
+
+                  <button
+                    type="button"
+                    onClick={handleUnlock}
+                    disabled={unlocking}
+                    className={`min-h-[46px] px-5 py-2.5 rounded-lg disabled:opacity-50 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-2 shadow-xs ${
+                      detail.session.status === 'LOCKED'
+                        ? 'bg-emerald-600 hover:bg-emerald-700'
+                        : 'bg-blue-700 hover:bg-blue-800'
+                    }`}
+                  >
+                    <Unlock className="w-4 h-4" />
+                    {unlocking
+                      ? 'Membuka Kunci...'
+                      : detail.session.status === 'LOCKED'
+                      ? 'BUKA KUNCI SEKARANG'
+                      : 'RESET PELANGGARAN / BUKA KUNCI'}
+                  </button>
                 </div>
               )}
 
@@ -221,8 +246,8 @@ export function SessionDetailModal({
                       Kunci Paksa Layar Peserta (Realtime)
                     </div>
                     <p className="text-xs text-red-800">
-                      Jika peserta terindikasi curang di ruang ujian, kunci layar mereka seketika dan nonaktifkan token
-                      aktif.
+                      Jika peserta terindikasi curang di ruang ujian, kunci layar mereka seketika secara
+                      realtime.
                     </p>
                     <input
                       type="text"
@@ -244,47 +269,6 @@ export function SessionDetailModal({
                 </div>
               )}
 
-              {/* Unlock Action Box */}
-              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-                <div className="space-y-1">
-                  <div className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                    {detail.session.status === 'LOCKED' ? (
-                      <Lock className="w-4 h-4 text-red-600" />
-                    ) : (
-                      <Unlock className="w-4 h-4 text-blue-700" />
-                    )}
-                    Buka Kunci & Terbitkan Token Baru
-                  </div>
-                  <p className="text-xs text-slate-600">
-                    Token lama akan otomatis dinonaktifkan. Token baru terikat eksklusif pada peserta ini dan mencatat
-                    nama pengawas serta waktu penerbitan.
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
-                  <select
-                    value={expiryMinutes}
-                    onChange={(e) => setExpiryMinutes(Number(e.target.value))}
-                    aria-label="Masa berlaku token baru"
-                    className="min-h-[42px] px-2.5 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  >
-                    <option value={15}>15 menit</option>
-                    <option value={30}>30 menit</option>
-                    <option value={60}>60 menit</option>
-                    <option value={120}>120 menit</option>
-                  </select>
-                  <button
-                    type="button"
-                    onClick={handleUnlock}
-                    disabled={unlocking}
-                    className="flex-1 sm:flex-none min-h-[42px] px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5"
-                  >
-                    <Unlock className="w-3.5 h-3.5" />
-                    {unlocking ? 'Memproses...' : 'BUKA KUNCI'}
-                  </button>
-                </div>
-              </div>
-
               {/* Violations List */}
               <div className="space-y-2.5">
                 <h4 className="text-sm font-bold text-slate-900 flex items-center gap-2">
@@ -294,7 +278,7 @@ export function SessionDetailModal({
                 {detail.violations.length === 0 ? (
                   <p className="text-xs text-slate-500 py-3">Belum ada pelanggaran tercatat pada sesi ini.</p>
                 ) : (
-                  <div className="border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="border border-slate-200 rounded-lg overflow-x-auto">
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
@@ -327,11 +311,13 @@ export function SessionDetailModal({
 
               {/* Token History for this participant */}
               <div className="space-y-2.5">
-                <h4 className="text-sm font-bold text-slate-900">Riwayat Token Peserta ({detail.tokens.length})</h4>
+                <h4 className="text-sm font-bold text-slate-900">
+                  Riwayat Token Peserta ({detail.tokens.length})
+                </h4>
                 {detail.tokens.length === 0 ? (
                   <p className="text-xs text-slate-500">Belum ada riwayat token.</p>
                 ) : (
-                  <div className="border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="border border-slate-200 rounded-lg overflow-x-auto">
                     <table className="w-full text-left border-collapse">
                       <thead>
                         <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
@@ -353,7 +339,7 @@ export function SessionDetailModal({
                             <td className="py-2.5 px-3">
                               <TokenStatusText status={t.status} />
                             </td>
-                            <td className="py-2.5 px-3 text-right font-mono text-slate-500 tabular-nums">
+                            <td className="py-2.5 px-3 text-right font-mono text-slate-500 tabular-nums whitespace-nowrap">
                               {formatDateTime(t.issued_at)}
                             </td>
                           </tr>

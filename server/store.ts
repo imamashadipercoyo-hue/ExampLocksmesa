@@ -740,9 +740,18 @@ class SmesaStore {
       })
       .map((t) => {
         const scope = t.scope_type || 'EXAM';
+        const usageMode = t.is_unlock_token ? 'SINGLE_STUDENT' : t.usage_mode || 'SINGLE_STUDENT';
         const exm = t.exam_id ? examMap.get(t.exam_id) : null;
         const assignedStu = t.student_id ? studentMap.get(t.student_id) : null;
         const usedStu = t.used_by_student_id ? studentMap.get(t.used_by_student_id) : null;
+        const usageCount =
+          usageMode === 'MULTI_STUDENT'
+            ? Array.isArray(t.used_by_student_ids)
+              ? t.used_by_student_ids.length
+              : t.usage_count || 0
+            : t.used_by_student_id
+            ? 1
+            : 0;
         const scopeLabel =
           scope === 'ALL_EXAMS'
             ? 'Semua Jenis Ujian'
@@ -752,6 +761,8 @@ class SmesaStore {
         return {
           ...t,
           scope_type: scope,
+          usage_mode: usageMode,
+          usage_count: usageCount,
           exam_nama: scopeLabel,
           scope_label: scopeLabel,
           assigned_student_nama: assignedStu?.nama || null,
@@ -881,7 +892,7 @@ class SmesaStore {
       resultingStatus = 'LOCKED';
       warningLevel = 3;
       modalTitle = 'UJIAN TERKUNCI';
-      modalMessage = 'Silakan hubungi pengawas untuk mendapatkan TOKEN BARU.';
+      modalMessage = 'Silakan hubungi pengawas atau admin untuk membuka kunci ujian Anda.';
       locked = true;
     }
 
@@ -895,10 +906,15 @@ class SmesaStore {
       : `Peringatan ${warningLevel} (${eventType})`;
     session.last_activity_at = nowIso;
 
-    // On 3rd violation (LOCKED), invalidate the currently active token automatically!
+    // On 3rd violation (LOCKED), invalidate the student's personal token automatically.
+    // Never invalidate a shared MULTI_STUDENT token because other students use the same code.
     if (locked && session.current_token_id) {
       const activeTok = this.db.tokens.find((t) => t.id === session.current_token_id);
-      if (activeTok && activeTok.status !== 'INVALID') {
+      if (
+        activeTok &&
+        activeTok.status !== 'INVALID' &&
+        (activeTok.usage_mode || 'SINGLE_STUDENT') !== 'MULTI_STUDENT'
+      ) {
         activeTok.status = 'INVALID';
         activeTok.invalidated_at = nowIso;
       }
@@ -1002,7 +1018,11 @@ class SmesaStore {
 
     if (session.current_token_id) {
       const activeTok = this.db.tokens.find((t) => t.id === session.current_token_id);
-      if (activeTok && activeTok.status !== 'INVALID') {
+      if (
+        activeTok &&
+        activeTok.status !== 'INVALID' &&
+        (activeTok.usage_mode || 'SINGLE_STUDENT') !== 'MULTI_STUDENT'
+      ) {
         activeTok.status = 'INVALID';
         activeTok.invalidated_at = nowIso;
       }

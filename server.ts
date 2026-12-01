@@ -351,12 +351,16 @@ async function createAppServer() {
       return res.status(403).json({ error: 'Masa berlaku token telah habis. Minta token baru ke pengawas.' });
     }
 
-    // Strict ownership & anti-sharing enforcement
-    if (token.student_id && token.student_id !== student.id) {
-      return res.status(403).json({ error: 'Token khusus ini diterbitkan untuk peserta lain dan tidak dapat digunakan.' });
-    }
-    if (token.used_by_student_id && token.used_by_student_id !== student.id) {
-      return res.status(403).json({ error: 'Token sudah dipakai oleh siswa lain. Satu token hanya untuk satu peserta.' });
+    const usageMode = token.is_unlock_token ? 'SINGLE_STUDENT' : token.usage_mode || 'SINGLE_STUDENT';
+
+    // Strict ownership & anti-sharing enforcement for 1-token-1-student mode
+    if (usageMode === 'SINGLE_STUDENT') {
+      if (token.student_id && token.student_id !== student.id) {
+        return res.status(403).json({ error: 'Token khusus ini diterbitkan untuk peserta lain dan tidak dapat digunakan.' });
+      }
+      if (token.used_by_student_id && token.used_by_student_id !== student.id) {
+        return res.status(403).json({ error: 'Token sudah dipakai oleh siswa lain. Token ini hanya berlaku untuk satu peserta.' });
+      }
     }
 
     const scope = token.scope_type || 'EXAM';
@@ -434,13 +438,30 @@ async function createAppServer() {
     const nowIso = new Date().toISOString();
     let session = state.exam_sessions.find((s) => s.exam_id === exam.id && s.student_id === student.id);
 
+    const recordTokenUse = () => {
+      if (usageMode === 'MULTI_STUDENT') {
+        if (!Array.isArray(token.used_by_student_ids)) {
+          token.used_by_student_ids = [];
+        }
+        if (!token.used_by_student_ids.includes(student.id)) {
+          token.used_by_student_ids.push(student.id);
+        }
+        token.usage_count = token.used_by_student_ids.length;
+        // Keep shared token ACTIVE so other participants can also enter until expired/revoked
+      } else {
+        token.status = 'USED';
+        token.used_by_student_id = student.id;
+        token.usage_count = 1;
+      }
+    };
+
     if (session) {
       if (session.status === 'COMPLETED') {
         return res.status(403).json({ error: 'Anda sudah menyelesaikan ujian ini.' });
       }
       if (session.status === 'LOCKED' && !token.is_unlock_token) {
         return res.status(423).json({
-          error: 'Sesi ujian Anda sedang TERKUNCI. Hubungi pengawas untuk mendapatkan TOKEN BARU khusus.',
+          error: 'Sesi ujian Anda sedang TERKUNCI. Hubungi pengawas atau admin untuk membuka kunci ujian Anda.',
           locked: true,
         });
       }
@@ -453,19 +474,18 @@ async function createAppServer() {
         session.last_activity_at = nowIso;
         token.status = 'USED';
         token.used_by_student_id = student.id;
+        token.usage_count = 1;
       } else {
-        // Reconnecting with their own previously bound token
-        if (token.status === 'ACTIVE') {
-          token.status = 'USED';
-          token.used_by_student_id = student.id;
+        // Reconnecting with their own previously bound token or shared exam token
+        if (usageMode === 'MULTI_STUDENT' || token.status === 'ACTIVE') {
+          recordTokenUse();
         }
         session.current_token_id = token.id;
         session.last_activity = 'Peserta tersambung kembali ke halaman ujian';
         session.last_activity_at = nowIso;
       }
     } else {
-      token.status = 'USED';
-      token.used_by_student_id = student.id;
+      recordTokenUse();
       session = {
         session_id: `ses-${crypto.randomUUID().slice(0, 8)}`,
         exam_id: exam.id,
@@ -802,7 +822,7 @@ async function createAppServer() {
         session: result.session,
         message:
           reason?.trim() ||
-          `Sesi ujian Anda dikunci langsung oleh ${req.staff!.full_name}. Silakan hubungi pengawas untuk mendapatkan TOKEN BARU.`,
+          `Sesi ujian Anda dikunci langsung oleh ${req.staff!.full_name}. Silakan hubungi pengawas atau admin untuk membuka kunci ujian Anda.`,
       });
 
       broadcastDashboardUpdate('session:force_locked', {
@@ -832,80 +852,66 @@ async function createAppServer() {
       return res.status(403).json({ error: 'Anda tidak berwenang membuka kunci peserta di luar kelas pengawasan.' });
     }
 
-    const expiryMinutes = Math.min(240, Math.max(5, Number(req.body?.expiry_minutes) || 30));
+    if (session.status === 'COMPLETED') {
+      return res.status(400).json({ error: 'Sesi ujian peserta ini sudah selesai.' });
+    }
+
     const nowIso = new Date().toISOString();
 
-    // Invalidate previous active token(s) for this session/student on this exam
-    for (const tok of state.tokens) {
+    // Restore the student's personal bound token if it was invalidated on lock so reconnection works without a new token
+    if (session.current_token_id) {
+      const boundTok = state.tokens.find((t) => t.id === session.current_token_id);
       if (
-        tok.id === session.current_token_id ||
-        (tok.exam_id === session.exam_id && tok.student_id === student.id && tok.status === 'ACTIVE')
+        boundTok &&
+        boundTok.status === 'INVALID' &&
+        (boundTok.usage_mode || 'SINGLE_STUDENT') !== 'MULTI_STUDENT'
       ) {
-        tok.status = 'INVALID';
-        tok.invalidated_at = nowIso;
+        boundTok.status = 'USED';
+        boundTok.used_by_student_id = student.id;
+        boundTok.invalidated_at = null;
       }
     }
 
-    // Generate unique personal unlock token
-    let code = generateUniqueTokenCode('UNLK');
-    while (state.tokens.some((t) => t.code === code)) {
-      code = generateUniqueTokenCode('UNLK');
-    }
-
-    const newToken = {
-      id: `tok-${crypto.randomUUID().slice(0, 8)}`,
-      code,
-      scope_type: 'EXAM' as const,
-      exam_id: session.exam_id,
-      target_subject: null,
-      student_id: student.id, // STRICTLY bound to this student only
-      used_by_student_id: null,
-      status: 'ACTIVE' as const,
-      is_unlock_token: true,
-      expires_at: new Date(Date.now() + expiryMinutes * 60000).toISOString(),
-      issued_by: req.staff!.full_name,
-      issued_by_role: req.staff!.role,
-      issued_at: nowIso,
-      invalidated_at: null,
-    };
-    state.tokens.unshift(newToken);
-
+    // Unlock session immediately so student can resume without entering any token
+    session.status = 'ACTIVE';
+    session.violation_count = 0;
+    session.is_fullscreen = false;
     session.unlocked_count += 1;
-    session.last_activity = `Token baru (${code}) diterbitkan oleh ${req.staff!.full_name}`;
+    session.last_activity = `Kunci dibuka langsung oleh ${req.staff!.full_name} — siswa dapat melanjutkan ujian`;
     session.last_activity_at = nowIso;
 
     store.addActivity(
       req.staff!.full_name,
       req.staff!.role,
-      `Membuka kunci & menerbitkan token baru ${code} khusus untuk ${student.nama} (${student.nis})`,
+      `Membuka kunci sesi ${student.nama} (${student.nis}) secara langsung tanpa token baru`,
       { session_id: session.session_id, exam_id: session.exam_id, student_id: student.id }
     );
-    store.addAudit('unlock', req.staff!.full_name, req.staff!.role, session.session_id, `Buka kunci sesi ${student.nama} (${student.nis})`);
     store.addAudit(
-      'token_baru',
+      'unlock',
       req.staff!.full_name,
       req.staff!.role,
-      newToken.id,
-      `Token baru ${code} diterbitkan khusus untuk ${student.nama} (${student.nis}), berlaku ${expiryMinutes} menit`,
-      { student_nis: student.nis, expiry_minutes: expiryMinutes }
+      session.session_id,
+      `Buka kunci langsung sesi ${student.nama} (${student.nis}) — pelanggaran direset ke 0`
     );
     store.save();
 
     broadcastDashboardUpdate('session:unlocked', {
       severity: 'info',
-      message: `${req.staff!.full_name} menerbitkan token buka kunci untuk ${student.nama}.`,
+      message: `${req.staff!.full_name} membuka kunci ujian ${student.nama}. Siswa dapat langsung melanjutkan.`,
     });
     notifyStudentSession(session.session_id, {
-      type: 'student:unlock_ready',
-      message: 'Pengawas telah menerbitkan TOKEN BARU untuk Anda. Silakan masukkan token dari pengawas.',
+      type: 'student:unlocked',
+      session: { ...session },
+      message: `Kunci ujian Anda telah dibuka oleh ${req.staff!.full_name}. Silakan lanjutkan ujian.`,
     });
 
-    res.json({ token: newToken, session });
+    res.json({ session: { ...session }, unlocked: true });
   });
 
   app.post('/api/tokens/generate', requireStaff(['ADMIN', 'PENGAWAS']), (req: AuthRequest, res) => {
     const {
       scope_type: rawScopeType,
+      usage_mode: rawUsageMode,
       exam_id,
       target_subject,
       is_unlock_token,
@@ -918,6 +924,8 @@ async function createAppServer() {
     const scopeType: 'EXAM' | 'SUBJECT' | 'ALL_EXAMS' =
       rawScopeType === 'ALL_EXAMS' || rawScopeType === 'SUBJECT' ? rawScopeType : 'EXAM';
     const isUnlock = Boolean(is_unlock_token);
+    const usageMode: 'SINGLE_STUDENT' | 'MULTI_STUDENT' =
+      !isUnlock && rawUsageMode === 'MULTI_STUDENT' ? 'MULTI_STUDENT' : 'SINGLE_STUDENT';
 
     let resolvedExamId: string | null = null;
     let resolvedSubject: string | null = null;
@@ -943,7 +951,7 @@ async function createAppServer() {
     const expiresIso = new Date(Date.now() + expiryMin * 60000).toISOString();
 
     let targetStudentId: string | null = null;
-    if (student_id) {
+    if (usageMode === 'SINGLE_STUDENT' && student_id) {
       const stu = state.students.find((s) => s.id === student_id);
       if (!stu) return res.status(404).json({ error: 'Siswa tujuan tidak ditemukan.' });
       targetStudentId = stu.id;
@@ -951,14 +959,21 @@ async function createAppServer() {
 
     const prefix = isUnlock
       ? 'UNLK'
+      : usageMode === 'MULTI_STUDENT'
+      ? scopeType === 'ALL_EXAMS'
+        ? 'UMUM'
+        : scopeType === 'SUBJECT'
+        ? 'MPL'
+        : 'UJN'
       : scopeType === 'ALL_EXAMS'
       ? 'ALL'
       : scopeType === 'SUBJECT'
-      ? 'MPL'
+      ? 'MPLS'
       : 'SMS';
 
+    const totalToCreate = usageMode === 'MULTI_STUDENT' ? 1 : targetStudentId ? 1 : qty;
     const created = [];
-    for (let i = 0; i < (targetStudentId ? 1 : qty); i++) {
+    for (let i = 0; i < totalToCreate; i++) {
       let code = generateUniqueTokenCode(prefix);
       while (state.tokens.some((t) => t.code === code)) {
         code = generateUniqueTokenCode(prefix);
@@ -967,10 +982,13 @@ async function createAppServer() {
         id: `tok-${crypto.randomUUID().slice(0, 8)}`,
         code,
         scope_type: scopeType,
+        usage_mode: usageMode,
         exam_id: resolvedExamId,
         target_subject: resolvedSubject,
         student_id: targetStudentId,
         used_by_student_id: null,
+        used_by_student_ids: [],
+        usage_count: 0,
         status: 'ACTIVE' as const,
         is_unlock_token: isUnlock,
         expires_at: expiresIso,
@@ -983,18 +1001,23 @@ async function createAppServer() {
       created.push(record);
     }
 
-    const kindLabel = isUnlock ? 'token buka kunci' : 'token ujian';
+    const modeSummary = isUnlock
+      ? 'token buka kunci'
+      : usageMode === 'MULTI_STUDENT'
+      ? 'token masuk bersama (1 Token = Semua Peserta)'
+      : 'token masuk pribadi (1 Token = 1 Siswa)';
+
     store.addAudit(
       isUnlock ? 'token_baru' : 'generate_token',
       req.staff!.full_name,
       req.staff!.role,
       resolvedExamId,
-      `Membuat ${created.length} ${kindLabel} (${scopeSummary}, berlaku ${expiryMin} menit)`
+      `Membuat ${created.length} ${modeSummary} (${scopeSummary}, berlaku ${expiryMin} menit)`
     );
     store.addActivity(
       req.staff!.full_name,
       req.staff!.role,
-      `Menerbitkan ${created.length} ${kindLabel} — ${scopeSummary}`,
+      `Menerbitkan ${created.length} ${modeSummary} — ${scopeSummary}`,
       { exam_id: resolvedExamId, student_id: targetStudentId }
     );
     store.save();

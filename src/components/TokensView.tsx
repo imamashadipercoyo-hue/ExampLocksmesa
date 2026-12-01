@@ -3,15 +3,18 @@ import {
   BookOpen,
   Check,
   Copy,
+  FileText,
   Globe,
   KeyRound,
   LockOpen,
   Plus,
   RefreshCw,
+  User,
+  Users,
   XCircle,
 } from 'lucide-react';
 import { ApiError, apiRequest, formatDateTime } from '../lib/api';
-import type { DashboardSnapshot, TokenScopeType, TokenStatus } from '../types';
+import type { DashboardSnapshot, TokenScopeType, TokenStatus, TokenUsageMode } from '../types';
 import { TokenStatusText } from './StatusIndicator';
 
 interface TokensViewProps {
@@ -48,6 +51,7 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
   }, [snapshot.students, lockedStudentIds]);
 
   const [isUnlockToken, setIsUnlockToken] = useState(false);
+  const [usageMode, setUsageMode] = useState<TokenUsageMode>('MULTI_STUDENT');
   const [scopeType, setScopeType] = useState<TokenScopeType>('ALL_EXAMS');
   const [examId, setExamId] = useState(snapshot.exams[0]?.id || '');
   const [targetSubject, setTargetSubject] = useState('');
@@ -58,16 +62,23 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
 
   const [statusFilter, setStatusFilter] = useState<'ALL' | TokenStatus>('ALL');
   const [kindFilter, setKindFilter] = useState<'ALL' | 'EXAM' | 'UNLOCK'>('ALL');
+  const [modeFilter, setModeFilter] = useState<'ALL' | TokenUsageMode>('ALL');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const isMultiStudent = !isUnlockToken && usageMode === 'MULTI_STUDENT';
 
   const filteredTokens = useMemo(() => {
     return snapshot.tokens.filter((t) => {
       if (statusFilter !== 'ALL' && t.status !== statusFilter) return false;
       if (kindFilter === 'UNLOCK' && !t.is_unlock_token) return false;
       if (kindFilter === 'EXAM' && t.is_unlock_token) return false;
+      if (modeFilter !== 'ALL') {
+        const tokenMode: TokenUsageMode = t.is_unlock_token ? 'SINGLE_STUDENT' : t.usage_mode || 'SINGLE_STUDENT';
+        if (tokenMode !== modeFilter) return false;
+      }
       return true;
     });
-  }, [snapshot.tokens, statusFilter, kindFilter]);
+  }, [snapshot.tokens, statusFilter, kindFilter, modeFilter]);
 
   async function handleGenerate(e: FormEvent) {
     e.preventDefault();
@@ -85,20 +96,26 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
 
     setGenerating(true);
     try {
+      const effectiveUsageMode: TokenUsageMode = isUnlockToken ? 'SINGLE_STUDENT' : usageMode;
       const res = await apiRequest<{ tokens: Array<{ code: string }> }>('/api/tokens/generate', {
         method: 'POST',
         token: authToken,
         body: {
           scope_type: scopeType,
+          usage_mode: effectiveUsageMode,
           exam_id: scopeType === 'EXAM' ? resolvedExamId : null,
           target_subject: scopeType === 'SUBJECT' ? resolvedSubject : null,
           is_unlock_token: isUnlockToken,
-          student_id: studentId || null,
+          student_id: effectiveUsageMode === 'MULTI_STUDENT' ? null : studentId || null,
           expiry_minutes: expiryMinutes,
-          count: studentId ? 1 : count,
+          count: effectiveUsageMode === 'MULTI_STUDENT' ? 1 : studentId ? 1 : count,
         },
       });
-      const label = isUnlockToken ? 'token buka kunci' : 'token ujian';
+      const label = isUnlockToken
+        ? 'token buka kunci'
+        : effectiveUsageMode === 'MULTI_STUDENT'
+        ? 'token bersama (semua peserta)'
+        : 'token pribadi (1 siswa)';
       const firstCode = res.tokens[0]?.code;
       onNotify(
         'success',
@@ -136,111 +153,190 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-2xl font-bold text-[#0B1F3A]">Manajemen Token Ujian & Buka Kunci</h1>
+        <h1 className="text-2xl font-bold text-[#0B1F3A]">Manajemen Token Ujian</h1>
         <p className="text-sm text-slate-600 mt-0.5">
-          Atur token untuk <strong>Semua Jenis Ujian</strong>, <strong>Berdasarkan Mata Pelajaran (Mapel)</strong>,
-          atau <strong>Ujian Tertentu</strong> — baik untuk masuk ujian maupun membuka sesi siswa yang terkunci.
+          Buat <strong>Token Masuk Ujian</strong> dengan pilihan <strong>1 Token = 1 Siswa</strong> atau{' '}
+          <strong>1 Token = Semua Peserta</strong> (untuk semua ujian, mapel tertentu, atau ujian tertentu).
         </p>
       </div>
 
       {/* Generate Token Form */}
       <form
         onSubmit={handleGenerate}
-        className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
+        className="bg-white border border-slate-200 rounded-xl p-5 space-y-5"
       >
-        {/* Row 1: Token Purpose + Scope Mode */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {/* Step 1: Kategori Token */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+          <div className="grid grid-cols-2 gap-2 sm:w-auto w-full">
+            <button
+              type="button"
+              onClick={() => {
+                setIsUnlockToken(false);
+                setExpiryMinutes(120);
+              }}
+              className={`min-h-[44px] px-4 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-2 ${
+                !isUnlockToken
+                  ? 'bg-[#0B1F3A] border-[#0B1F3A] text-white'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <KeyRound className="w-4 h-4 shrink-0" />
+              Token Masuk Ujian
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setIsUnlockToken(true);
+                setUsageMode('SINGLE_STUDENT');
+                setExpiryMinutes(30);
+              }}
+              className={`min-h-[44px] px-4 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-2 ${
+                isUnlockToken
+                  ? 'bg-amber-600 border-amber-600 text-white'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <LockOpen className="w-4 h-4 shrink-0" />
+              Token Buka Kunci (Opsional)
+            </button>
+          </div>
+          {isUnlockToken && (
+            <p className="text-xs text-amber-800">
+              Catatan: Pengawas/Admin juga dapat membuka kunci peserta langsung tanpa token dari menu{' '}
+              <strong>Monitoring Peserta</strong>.
+            </p>
+          )}
+        </div>
+
+        {/* Step 2: Mode Pemakaian Token (khusus Token Masuk Ujian) */}
+        {!isUnlockToken && (
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Fungsi Token
+            <label className="block text-xs font-semibold text-slate-700 mb-2">
+              Mode Pemakaian Token Masuk Ujian
             </label>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => setIsUnlockToken(false)}
-                className={`px-3 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 ${
-                  !isUnlockToken
-                    ? 'bg-[#0B1F3A] border-[#0B1F3A] text-white'
-                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <KeyRound className="w-3.5 h-3.5" />
-                Token Masuk Ujian
-              </button>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <button
                 type="button"
                 onClick={() => {
-                  setIsUnlockToken(true);
-                  setExpiryMinutes(30);
+                  setUsageMode('SINGLE_STUDENT');
                 }}
-                className={`px-3 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 ${
-                  isUnlockToken
-                    ? 'bg-amber-600 border-amber-600 text-white'
-                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                className={`text-left p-3.5 rounded-xl border transition-colors flex items-start gap-3 ${
+                  usageMode === 'SINGLE_STUDENT'
+                    ? 'bg-blue-50/70 border-blue-700 ring-1 ring-blue-700'
+                    : 'bg-white border-slate-200 hover:bg-slate-50'
                 }`}
               >
-                <LockOpen className="w-3.5 h-3.5" />
-                Buka Siswa Terkunci
+                <div
+                  className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                    usageMode === 'SINGLE_STUDENT'
+                      ? 'bg-blue-700 text-white'
+                      : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  <User className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-[#0B1F3A]">1 Token = 1 Siswa</div>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                    Kode token bersifat pribadi dan otomatis terkunci pada 1 siswa saja. Tidak dapat dibagikan ke
+                    peserta lain.
+                  </p>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setUsageMode('MULTI_STUDENT');
+                  setStudentId('');
+                  setCount(1);
+                }}
+                className={`text-left p-3.5 rounded-xl border transition-colors flex items-start gap-3 ${
+                  usageMode === 'MULTI_STUDENT'
+                    ? 'bg-blue-50/70 border-blue-700 ring-1 ring-blue-700'
+                    : 'bg-white border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <div
+                  className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                    usageMode === 'MULTI_STUDENT'
+                      ? 'bg-blue-700 text-white'
+                      : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  <Users className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-[#0B1F3A]">
+                    1 Token = Semua Peserta (Ujian / Mapel Tertentu)
+                  </div>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                    Cukup 1 kode token yang dapat digunakan bersama oleh seluruh peserta untuk masuk semua ujian,
+                    mapel tertentu, atau ujian tertentu hingga masa berlaku habis.
+                  </p>
+                </div>
               </button>
             </div>
           </div>
+        )}
 
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Cakupan Berlaku Token
-            </label>
-            <div className="grid grid-cols-3 gap-2">
-              <button
-                type="button"
-                onClick={() => setScopeType('ALL_EXAMS')}
-                className={`px-2.5 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-1 ${
-                  scopeType === 'ALL_EXAMS'
-                    ? 'bg-blue-700 border-blue-700 text-white'
-                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <Globe className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">Semua Ujian</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setScopeType('SUBJECT');
-                  if (!targetSubject && subjects[0]) setTargetSubject(subjects[0]);
-                }}
-                className={`px-2.5 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-1 ${
-                  scopeType === 'SUBJECT'
-                    ? 'bg-blue-700 border-blue-700 text-white'
-                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <BookOpen className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">Per Mapel</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setScopeType('EXAM')}
-                className={`px-2.5 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-1 ${
-                  scopeType === 'EXAM'
-                    ? 'bg-blue-700 border-blue-700 text-white'
-                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-                }`}
-              >
-                <span className="truncate">Ujian Tertentu</span>
-              </button>
-            </div>
+        {/* Step 3: Cakupan Berlaku Token */}
+        <div>
+          <label className="block text-xs font-semibold text-slate-700 mb-2">
+            Cakupan Berlaku Token
+          </label>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => setScopeType('ALL_EXAMS')}
+              className={`min-h-[42px] px-3 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 ${
+                scopeType === 'ALL_EXAMS'
+                  ? 'bg-blue-700 border-blue-700 text-white'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <Globe className="w-3.5 h-3.5 shrink-0" />
+              <span>Semua Ujian Aktif</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setScopeType('SUBJECT');
+                if (!targetSubject && subjects[0]) setTargetSubject(subjects[0]);
+              }}
+              className={`min-h-[42px] px-3 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 ${
+                scopeType === 'SUBJECT'
+                  ? 'bg-blue-700 border-blue-700 text-white'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <BookOpen className="w-3.5 h-3.5 shrink-0" />
+              <span>Mapel Tertentu</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setScopeType('EXAM')}
+              className={`min-h-[42px] px-3 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 ${
+                scopeType === 'EXAM'
+                  ? 'bg-blue-700 border-blue-700 text-white'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5 shrink-0" />
+              <span>Ujian Tertentu</span>
+            </button>
           </div>
         </div>
 
-        {/* Row 2: Dynamic Target Selector + Student + Expiry + Count + Submit */}
-        <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end pt-2 border-t border-slate-100">
+        {/* Step 4: Dynamic Target Selector + Student/Scope Info + Expiry + Count + Submit */}
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end pt-3 border-t border-slate-100">
           <div className="md:col-span-4">
             {scopeType === 'ALL_EXAMS' ? (
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                   Target Ujian
                 </label>
-                <div className="px-3 py-2 text-xs bg-blue-50/70 border border-blue-200 rounded-lg text-blue-900 font-medium">
+                <div className="px-3 py-2.5 text-xs bg-blue-50/70 border border-blue-200 rounded-lg text-blue-900 font-medium">
                   Berlaku untuk seluruh ujian berstatus AKTIF ({isUnlockToken ? 'buka kunci semua mapel' : 'lintas mapel'})
                 </div>
               </div>
@@ -253,7 +349,7 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
                   required
                   value={targetSubject || subjects[0] || ''}
                   onChange={(e) => setTargetSubject(e.target.value)}
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  className="w-full min-h-[40px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                 >
                   {subjects.length === 0 ? (
                     <option value="">Belum ada mata pelajaran</option>
@@ -275,7 +371,7 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
                   required
                   value={examId || snapshot.exams[0]?.id || ''}
                   onChange={(e) => setExamId(e.target.value)}
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  className="w-full min-h-[40px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                 >
                   {snapshot.exams.map((ex) => (
                     <option key={ex.id} value={ex.id}>
@@ -288,26 +384,40 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
           </div>
 
           <div className="md:col-span-3">
-            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-              {isUnlockToken ? 'Target Siswa Terkunci (Opsional)' : 'Target Siswa (Opsional)'}
-            </label>
-            <select
-              value={studentId}
-              onChange={(e) => setStudentId(e.target.value)}
-              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-            >
-              <option value="">
-                {isUnlockToken
-                  ? 'Umum — berlaku untuk siswa terkunci pertama'
-                  : 'Umum — terikat pada siswa pertama'}
-              </option>
-              {sortedStudents.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {lockedStudentIds.has(s.id) ? '[TERKUNCI] ' : ''}
-                  {s.nis} — {s.nama} ({s.kelas})
-                </option>
-              ))}
-            </select>
+            {isMultiStudent ? (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Target Peserta
+                </label>
+                <div className="px-3 py-2.5 text-xs bg-emerald-50/70 border border-emerald-200 rounded-lg text-emerald-900 font-medium flex items-center gap-1.5">
+                  <Users className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
+                  <span>Semua peserta aktif (multi-siswa)</span>
+                </div>
+              </div>
+            ) : (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  {isUnlockToken ? 'Target Siswa Terkunci (Opsional)' : 'Target Siswa (Opsional)'}
+                </label>
+                <select
+                  value={studentId}
+                  onChange={(e) => setStudentId(e.target.value)}
+                  className="w-full min-h-[40px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                >
+                  <option value="">
+                    {isUnlockToken
+                      ? 'Umum — berlaku untuk siswa terkunci pertama'
+                      : 'Umum — otomatis terkunci ke siswa pertama'}
+                  </option>
+                  {sortedStudents.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {lockedStudentIds.has(s.id) ? '[TERKUNCI] ' : ''}
+                      {s.nis} — {s.nama} ({s.kelas})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
 
           <div className="md:col-span-2">
@@ -315,7 +425,7 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
             <select
               value={expiryMinutes}
               onChange={(e) => setExpiryMinutes(Number(e.target.value))}
-              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+              className="w-full min-h-[40px] px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
             >
               <option value={15}>15 Menit</option>
               <option value={30}>30 Menit</option>
@@ -332,10 +442,10 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
               type="number"
               min={1}
               max={50}
-              disabled={Boolean(studentId)}
-              value={studentId ? 1 : count}
+              disabled={isMultiStudent || Boolean(studentId)}
+              value={isMultiStudent || studentId ? 1 : count}
               onChange={(e) => setCount(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
-              className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 disabled:bg-slate-100"
+              className="w-full min-h-[40px] px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 disabled:bg-slate-100 disabled:text-slate-500"
             />
           </div>
 
@@ -343,14 +453,20 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
             <button
               type="submit"
               disabled={generating}
-              className={`w-full py-2.5 px-4 rounded-lg disabled:opacity-50 text-white text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
+              className={`w-full min-h-[42px] py-2.5 px-4 rounded-lg disabled:opacity-50 text-white text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
                 isUnlockToken
                   ? 'bg-amber-600 hover:bg-amber-700'
                   : 'bg-blue-700 hover:bg-blue-800'
               }`}
             >
               {isUnlockToken ? <LockOpen className="w-3.5 h-3.5" /> : <Plus className="w-4 h-4" />}
-              {generating ? 'Membuat...' : isUnlockToken ? 'Buat Token Buka' : 'Generate Token'}
+              {generating
+                ? 'Membuat...'
+                : isUnlockToken
+                ? 'Buat Token Buka'
+                : isMultiStudent
+                ? 'Buat Token Bersama'
+                : 'Generate Token'}
             </button>
           </div>
         </div>
@@ -380,9 +496,20 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
             aria-label="Filter jenis token"
             className="px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
           >
-            <option value="ALL">Semua Jenis Token</option>
+            <option value="ALL">Semua Fungsi Token</option>
             <option value="EXAM">Token Masuk Ujian</option>
             <option value="UNLOCK">Token Buka Kunci</option>
+          </select>
+
+          <select
+            value={modeFilter}
+            onChange={(e) => setModeFilter(e.target.value as 'ALL' | TokenUsageMode)}
+            aria-label="Filter mode pemakaian token"
+            className="px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+          >
+            <option value="ALL">Semua Mode Pemakaian</option>
+            <option value="MULTI_STUDENT">1 Token = Semua Peserta</option>
+            <option value="SINGLE_STUDENT">1 Token = 1 Siswa</option>
           </select>
         </div>
         <span className="text-xs text-slate-500 font-mono tabular-nums">{filteredTokens.length} token</span>
@@ -397,9 +524,9 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                  <th className="py-3 px-4">Kode Token</th>
+                  <th className="py-3 px-4">Kode & Mode Token</th>
                   <th className="py-3 px-4">Cakupan / Mapel / Ujian</th>
-                  <th className="py-3 px-4">Pengguna / Khusus Siswa</th>
+                  <th className="py-3 px-4">Pemakaian / Peserta</th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-4">Penerbit</th>
                   <th className="py-3 px-4 text-right">Berlaku Hingga</th>
@@ -407,99 +534,124 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
-                {filteredTokens.map((t) => (
-                  <tr key={t.id} className="hover:bg-slate-50/70">
-                    <td className="py-3 px-4 whitespace-nowrap">
-                      <div className="flex items-center gap-2">
-                        {t.is_unlock_token ? (
-                          <LockOpen className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                        ) : (
-                          <KeyRound className="w-3.5 h-3.5 text-blue-700 shrink-0" />
-                        )}
-                        <span className="font-mono font-bold text-slate-900 tracking-wider">{t.code}</span>
-                        <button
-                          type="button"
-                          onClick={() => handleCopy(t.id, t.code)}
-                          className="p-1 text-slate-400 hover:text-slate-700 transition-colors"
-                          aria-label={`Salin token ${t.code}`}
-                        >
-                          {copiedId === t.id ? (
-                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                {filteredTokens.map((t) => {
+                  const isShared = !t.is_unlock_token && t.usage_mode === 'MULTI_STUDENT';
+                  return (
+                    <tr key={t.id} className="hover:bg-slate-50/70">
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <div className="flex items-center gap-2">
+                          {t.is_unlock_token ? (
+                            <LockOpen className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                          ) : isShared ? (
+                            <Users className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
                           ) : (
-                            <Copy className="w-3.5 h-3.5" />
+                            <KeyRound className="w-3.5 h-3.5 text-blue-700 shrink-0" />
                           )}
-                        </button>
-                      </div>
-                      {t.is_unlock_token && (
-                        <div className="text-[11px] text-amber-700 font-semibold mt-0.5">
-                          Token Buka Kunci
+                          <span className="font-mono font-bold text-slate-900 tracking-wider">{t.code}</span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopy(t.id, t.code)}
+                            className="p-1 text-slate-400 hover:text-slate-700 transition-colors"
+                            aria-label={`Salin token ${t.code}`}
+                          >
+                            {copiedId === t.id ? (
+                              <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            ) : (
+                              <Copy className="w-3.5 h-3.5" />
+                            )}
+                          </button>
                         </div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 text-slate-700 max-w-[230px]">
-                      <div className="font-semibold text-slate-900 truncate">
-                        {t.scope_label || t.exam_nama}
-                      </div>
-                      <div className="text-[11px] text-slate-500">
-                        {t.scope_type === 'ALL_EXAMS'
-                          ? 'Universal semua jenis ujian'
-                          : t.scope_type === 'SUBJECT'
-                          ? 'Berdasarkan mata pelajaran'
-                          : 'Ujian spesifik'}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-slate-600">
-                      {t.used_by_student_nama ? (
-                        <span>
-                          Dipakai: <strong className="text-slate-900">{t.used_by_student_nama}</strong> (
-                          {t.used_by_student_nis})
-                        </span>
-                      ) : t.assigned_student_nama ? (
-                        <span>
-                          Khusus: <strong className="text-slate-900">{t.assigned_student_nama}</strong> (
-                          {t.assigned_student_nis})
-                        </span>
-                      ) : (
-                        <span className="text-slate-400">Belum digunakan</span>
-                      )}
-                    </td>
-                    <td className="py-3 px-4">
-                      <TokenStatusText status={t.status} />
-                    </td>
-                    <td className="py-3 px-4">
-                      <div className="text-slate-800 font-medium">{t.issued_by}</div>
-                      <div className="text-slate-400 text-[11px] font-mono tabular-nums">
-                        {formatDateTime(t.issued_at)}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                      {formatDateTime(t.expires_at)}
-                    </td>
-                    <td className="py-3 px-4 text-right whitespace-nowrap">
-                      {t.status === 'ACTIVE' ? (
-                        <button
-                          type="button"
-                          onClick={() => handleToggleStatus(t.id, 'INVALID')}
-                          className="px-2.5 py-1 rounded-md text-red-700 hover:bg-red-50 border border-red-200 text-xs font-semibold inline-flex items-center gap-1 transition-colors"
+                        <div
+                          className={`text-[11px] font-semibold mt-0.5 ${
+                            t.is_unlock_token
+                              ? 'text-amber-700'
+                              : isShared
+                              ? 'text-emerald-700'
+                              : 'text-slate-500'
+                          }`}
                         >
-                          <XCircle className="w-3.5 h-3.5" />
-                          Batalkan
-                        </button>
-                      ) : t.status === 'INVALID' || t.status === 'EXPIRED' ? (
-                        <button
-                          type="button"
-                          onClick={() => handleToggleStatus(t.id, 'ACTIVE')}
-                          className="px-2.5 py-1 rounded-md text-emerald-700 hover:bg-emerald-50 border border-emerald-200 text-xs font-semibold inline-flex items-center gap-1 transition-colors"
-                        >
-                          <RefreshCw className="w-3.5 h-3.5" />
-                          Aktifkan
-                        </button>
-                      ) : (
-                        <span className="text-slate-400 text-xs">—</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                          {t.is_unlock_token
+                            ? 'Token Buka Kunci'
+                            : isShared
+                            ? '1 Token = Semua Peserta'
+                            : '1 Token = 1 Siswa'}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-slate-700 max-w-[230px]">
+                        <div className="font-semibold text-slate-900 truncate">
+                          {t.scope_label || t.exam_nama}
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {t.scope_type === 'ALL_EXAMS'
+                            ? 'Universal semua ujian aktif'
+                            : t.scope_type === 'SUBJECT'
+                            ? 'Berdasarkan mata pelajaran'
+                            : 'Ujian spesifik'}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-slate-600">
+                        {isShared ? (
+                          <div>
+                            <span className="text-slate-900 font-semibold font-mono tabular-nums">
+                              {t.usage_count} peserta
+                            </span>{' '}
+                            <span className="text-slate-500">telah masuk</span>
+                            <div className="text-[11px] text-emerald-700">
+                              Tetap aktif dipakai bersama hingga kedaluwarsa
+                            </div>
+                          </div>
+                        ) : t.used_by_student_nama ? (
+                          <span>
+                            Dipakai: <strong className="text-slate-900">{t.used_by_student_nama}</strong> (
+                            {t.used_by_student_nis})
+                          </span>
+                        ) : t.assigned_student_nama ? (
+                          <span>
+                            Khusus: <strong className="text-slate-900">{t.assigned_student_nama}</strong> (
+                            {t.assigned_student_nis})
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">Belum digunakan</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4">
+                        <TokenStatusText status={t.status} />
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="text-slate-800 font-medium">{t.issued_by}</div>
+                        <div className="text-slate-400 text-[11px] font-mono tabular-nums">
+                          {formatDateTime(t.issued_at)}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                        {formatDateTime(t.expires_at)}
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        {t.status === 'ACTIVE' ? (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleStatus(t.id, 'INVALID')}
+                            className="px-2.5 py-1 rounded-md text-red-700 hover:bg-red-50 border border-red-200 text-xs font-semibold inline-flex items-center gap-1 transition-colors"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            Batalkan
+                          </button>
+                        ) : t.status === 'INVALID' || t.status === 'EXPIRED' ? (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleStatus(t.id, 'ACTIVE')}
+                            className="px-2.5 py-1 rounded-md text-emerald-700 hover:bg-emerald-50 border border-emerald-200 text-xs font-semibold inline-flex items-center gap-1 transition-colors"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            Aktifkan
+                          </button>
+                        ) : (
+                          <span className="text-slate-400 text-xs">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

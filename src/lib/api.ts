@@ -19,6 +19,7 @@ export async function apiRequest<T>(
     method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
     token?: string | null;
     body?: unknown;
+    keepalive?: boolean;
   } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {};
@@ -33,6 +34,7 @@ export async function apiRequest<T>(
     method: options.method || 'GET',
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    keepalive: options.keepalive,
   });
 
   const text = await response.text();

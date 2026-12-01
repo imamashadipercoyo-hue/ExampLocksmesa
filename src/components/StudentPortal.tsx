@@ -9,6 +9,7 @@ import {
   Lock,
   LogOut,
   Maximize,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
@@ -163,20 +164,22 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
     reason: string;
   } | null>(null);
 
-  // Unlock token input on LOCKED screen
+  // Unlock status & optional manual token fallback on LOCKED screen
   const [unlockCode, setUnlockCode] = useState('');
   const [unlockError, setUnlockError] = useState('');
   const [unlockReadyHint, setUnlockReadyHint] = useState('');
   const [unlockSubmitting, setUnlockSubmitting] = useState(false);
+  const [checkingUnlock, setCheckingUnlock] = useState(false);
+  const [showManualTokenBox, setShowManualTokenBox] = useState(false);
 
   // Exam timer & live watermark timestamp
   const [remainingSeconds, setRemainingSeconds] = useState<number>(0);
   const [timerInitialized, setTimerInitialized] = useState(false);
   const [watermarkTime, setWatermarkTime] = useState(() =>
-    new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
+    new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
   );
 
-  // Refs to prevent duplicate / false-positive violations
+  // Refs to prevent duplicate / false-positive violations & enable 0ms synchronous DOM blackout
   const monitoringEnabledRef = useRef(false);
   const lastViolationTsRef = useRef<number>(0);
   const completingRef = useRef(false);
@@ -185,12 +188,36 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const baselineViewportRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
   const gateFormRef = useRef<HTMLDivElement | null>(null);
+  const examIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const instantBlackoutRef = useRef<HTMLDivElement | null>(null);
+  const preScreenshotTsRef = useRef<number>(0);
+  const preScreenshotResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingReturnNoticeRef = useRef<{
     level: 1 | 2;
     title: string;
     message: string;
     reason: string;
   } | null>(null);
+
+  const engageInstantBlackout = useCallback(() => {
+    if (examIframeRef.current) {
+      examIframeRef.current.style.visibility = 'hidden';
+      examIframeRef.current.style.opacity = '0';
+    }
+    if (instantBlackoutRef.current) {
+      instantBlackoutRef.current.style.display = 'flex';
+    }
+  }, []);
+
+  const releaseInstantBlackout = useCallback(() => {
+    if (instantBlackoutRef.current) {
+      instantBlackoutRef.current.style.display = 'none';
+    }
+    if (examIframeRef.current) {
+      examIframeRef.current.style.visibility = '';
+      examIframeRef.current.style.opacity = '';
+    }
+  }, []);
 
   const activePublicExams = useMemo(
     () => publicExams.filter((e) => e.status === 'AKTIF'),
@@ -238,7 +265,7 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       setRemainingSeconds(diff);
       setTimerInitialized(true);
       setWatermarkTime(
-        new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
+        new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
       );
     };
     tick();
@@ -305,6 +332,7 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
         method: 'POST',
         token,
         body: { event_type: eventType, detail },
+        keepalive: true,
       });
       if (!res.session) return;
       setSession(res.session);
@@ -364,7 +392,22 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
             message?: string;
             session?: ExamSession;
           };
-          if (msg.type === 'student:unlock_ready' && msg.message) {
+          if (msg.type === 'student:unlocked') {
+            if (msg.session) setSession(msg.session);
+            setUnlockCode('');
+            setUnlockError('');
+            setUnlockReadyHint('');
+            setLockedReasonNotice('');
+            setFullscreenBreach(false);
+            setPrivacyCurtainReason(null);
+            setShowManualTokenBox(false);
+            setStage('INSTRUCTIONS');
+            onNotify(
+              'success',
+              msg.message ||
+                'Kunci ujian Anda telah dibuka oleh pengawas/admin! Tekan KUNCI LAYAR & MULAI UJIAN untuk melanjutkan.'
+            );
+          } else if (msg.type === 'student:unlock_ready' && msg.message) {
             setUnlockReadyHint(msg.message);
             onNotify('info', msg.message);
           } else if (msg.type === 'student:force_locked') {
@@ -419,6 +462,48 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       ws?.close();
     };
   }, [bearerToken, session?.session_id, onNotify, reportViolation]);
+
+  // Automatic fallback check while LOCKED (ensures instant resume even if mobile WebSocket reconnected)
+  useEffect(() => {
+    if (stage !== 'LOCKED' || !bearerToken) return;
+    let cancelled = false;
+
+    const pollStatus = async () => {
+      try {
+        const res = await apiRequest<{ session: ExamSession }>('/api/student/session', {
+          token: bearerToken,
+        });
+        if (!cancelled && res.session && res.session.status !== 'LOCKED') {
+          setSession(res.session);
+          setUnlockCode('');
+          setUnlockError('');
+          setUnlockReadyHint('');
+          setLockedReasonNotice('');
+          setFullscreenBreach(false);
+          setPrivacyCurtainReason(null);
+          setShowManualTokenBox(false);
+          setStage(res.session.status === 'COMPLETED' ? 'COMPLETED' : 'INSTRUCTIONS');
+          if (res.session.status !== 'COMPLETED') {
+            onNotify(
+              'success',
+              'Kunci ujian Anda telah dibuka oleh pengawas/admin! Silakan lanjutkan ujian.'
+            );
+          }
+        }
+      } catch {
+        // Retry on next tick
+      }
+    };
+
+    const interval = setInterval(() => {
+      void pollStatus();
+    }, 3000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [stage, bearerToken, onNotify]);
 
   // Comprehensive Anti-Screenshot, Anti-Cheat, Split-Screen, Multi-Tab & Back-Lock Listeners
   useEffect(() => {
@@ -487,14 +572,39 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
     }, 950);
 
     const triggerScreenshotShield = (reason: string) => {
+      // 0ms synchronous DOM hide before React even schedules a render
+      engageInstantBlackout();
       setPrivacyCurtainReason(reason);
       overwriteClipboardForAntiScreenshot();
       void reportViolation('screenshot_attempt', reason);
     };
 
+    const triggerPreScreenshotBlackout = () => {
+      preScreenshotTsRef.current = Date.now();
+      engageInstantBlackout();
+      if (preScreenshotResetTimerRef.current) {
+        clearTimeout(preScreenshotResetTimerRef.current);
+      }
+      // If no screenshot/blur occurs within 1200ms, lift the temporary pre-shield cleanly
+      preScreenshotResetTimerRef.current = setTimeout(() => {
+        if (!document.hidden && document.hasFocus()) {
+          releaseInstantBlackout();
+        }
+      }, 1200);
+    };
+
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
-        // Instantly cover exam content so mobile recent-apps preview / screenshot switchers see blank shield
+        // 0ms instant blackout so mobile recent-apps / screenshot previews capture solid shield
+        engageInstantBlackout();
+        const afterPreShot = Date.now() - preScreenshotTsRef.current < 2200;
+        if (afterPreShot) {
+          preScreenshotTsRef.current = 0;
+          triggerScreenshotShield(
+            'Percobaan screenshot / tangkapan layar sistem terdeteksi saat halaman disembunyikan'
+          );
+          return;
+        }
         setPrivacyCurtainReason('Layar soal disembunyikan karena Anda berpindah tab atau aplikasi.');
         void reportViolation(
           'tab_switch',
@@ -513,6 +623,7 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
 
     const onPageHide = () => {
       if (!monitoringEnabledRef.current || completingRef.current) return;
+      engageInstantBlackout();
       setPrivacyCurtainReason('Halaman ujian disembunyikan dari layar utama.');
       void reportViolation(
         'page_visibility_hidden',
@@ -522,6 +633,7 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
 
     const onFullscreenChange = () => {
       if (!isDocumentFullscreen() && monitoringEnabledRef.current && !completingRef.current) {
+        engageInstantBlackout();
         setFullscreenBreach(true);
         void reportViolation('fullscreen_exit', 'Peserta keluar dari mode Layar Penuh (Fullscreen)');
       } else if (isDocumentFullscreen()) {
@@ -530,17 +642,32 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
     };
 
     const onWindowBlur = () => {
-      // Immediately evaluate if user clicked inside Google Form iframe or left the exam window
+      if (!monitoringEnabledRef.current || completingRef.current) return;
+      if (document.activeElement?.tagName === 'IFRAME') return;
+
+      // If Win+Shift / Cmd+Shift / VolumeDown was pressed right before blur, classify as screenshot_attempt!
+      if (Date.now() - preScreenshotTsRef.current < 2200) {
+        preScreenshotTsRef.current = 0;
+        triggerScreenshotShield(
+          'Percobaan screenshot / Snipping Tool / tangkapan layar sistem terdeteksi'
+        );
+        return;
+      }
+
+      // Immediately verify after 80ms whether user clicked into the Google Form iframe or left the exam
       setTimeout(() => {
         if (document.activeElement?.tagName === 'IFRAME') return;
         if (document.visibilityState === 'hidden') return; // Handled by visibilitychange
         if (!monitoringEnabledRef.current || completingRef.current) return;
-        setPrivacyCurtainReason('Layar ujian dilindungi karena fokus berpindah ke jendela atau overlay lain.');
+        engageInstantBlackout();
+        setPrivacyCurtainReason(
+          'Layar ujian dilindungi karena fokus berpindah ke jendela, panel notifikasi, atau alat tangkap layar lain.'
+        );
         void reportViolation(
           'window_blur',
-          'Layar ujian kehilangan fokus (membuka jendela lain, snipping tool, atau split-screen)'
+          'Layar ujian kehilangan fokus (panel notifikasi HP, snipping tool, jendela lain, atau split-screen)'
         );
-      }, 150);
+      }, 80);
     };
 
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
@@ -553,6 +680,18 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
     const onBeforePrint = () => {
       if (!monitoringEnabledRef.current || completingRef.current) return;
       triggerScreenshotShield('Percobaan mencetak atau menyimpan soal sebagai PDF terdeteksi');
+    };
+
+    // Mobile 3-finger screenshot gesture detection (Xiaomi, Oppo, Vivo, Realme, Infinix, OnePlus, etc.)
+    const onMultiFingerTouch = (e: TouchEvent) => {
+      if (!monitoringEnabledRef.current || completingRef.current) return;
+      if (e.touches && e.touches.length >= 3) {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerScreenshotShield(
+          'Gestur 3 jari di layar HP (indikasi screenshot layar) terdeteksi dan diblokir'
+        );
+      }
     };
 
     const onResize = () => {
@@ -572,6 +711,7 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
 
       // Split-screen / floating window detection: width suddenly narrows < 72% of initial width
       if (curW < base.width * 0.72) {
+        engageInstantBlackout();
         setPrivacyCurtainReason('Mode Split-Screen atau jendela mengambang terdeteksi dan dilarang!');
         void reportViolation(
           'split_screen_resize',
@@ -584,28 +724,45 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       const key = e.key.toLowerCase();
       const ctrlOrMeta = e.ctrlKey || e.metaKey;
 
-      // 1. Screenshot / Print / Screen-Capture Shortcuts (Windows, macOS, Chromebook, Android keyboard)
-      const isScreenshotShortcut =
-        e.key === 'PrintScreen' ||
-        e.code === 'PrintScreen' ||
-        (e.metaKey && e.shiftKey && ['3', '4', '5', '6', 's'].includes(key)) ||
-        (e.ctrlKey && e.shiftKey && ['s', 'p'].includes(key)) ||
-        (ctrlOrMeta && key === 'p');
+      // 1. Direct Screenshot / Web Capture / Print Shortcuts (Chrome, Firefox, Microsoft Edge, Windows, macOS)
+      const isPrintScreen = e.key === 'PrintScreen' || e.code === 'PrintScreen' || e.keyCode === 44;
+      const isBrowserScreenshotCombo =
+        (e.ctrlKey && e.shiftKey && ['s', 'x', 'p'].includes(key)) || // Edge Web Capture/Select, Firefox Screenshot, Chrome Command Capture
+        (e.metaKey && e.shiftKey && ['3', '4', '5', '6', 's'].includes(key)) || // Win+Shift+S, macOS Cmd+Shift+3/4/5
+        (ctrlOrMeta && key === 'p'); // Print / Save PDF
 
-      if (isScreenshotShortcut) {
+      if (isPrintScreen || isBrowserScreenshotCombo) {
         e.preventDefault();
         e.stopPropagation();
-        triggerScreenshotShield(
-          `Percobaan screenshot / cetak soal terdeteksi (tombol ${e.key})`
-        );
+        const comboDesc = isPrintScreen
+          ? 'Tombol PrintScreen'
+          : e.ctrlKey && e.shiftKey && key === 's'
+          ? 'Ctrl+Shift+S (Screenshot Firefox / Edge Web Capture)'
+          : e.ctrlKey && e.shiftKey && key === 'x'
+          ? 'Ctrl+Shift+X (Edge Web Select)'
+          : e.ctrlKey && e.shiftKey && key === 'p'
+          ? 'Ctrl+Shift+P (Chrome/Edge Capture Command)'
+          : `${e.metaKey ? 'Win/Cmd' : 'Ctrl'}+${e.shiftKey ? 'Shift+' : ''}${key.toUpperCase()}`;
+        triggerScreenshotShield(`Percobaan tangkapan layar / cetak soal terdeteksi (${comboDesc})`);
         return;
       }
 
-      // 2. Inspect / DevTools / View Source / Save Page / Address Bar shortcuts
+      // 1b. Pre-emptive 0ms blackout when Win+Shift / Cmd+Shift or VolumeDown hardware key is held
+      if (
+        (e.metaKey && e.shiftKey) ||
+        e.key === 'AudioVolumeDown' ||
+        e.key === 'VolumeDown'
+      ) {
+        triggerPreScreenshotBlackout();
+        return;
+      }
+
+      // 2. Inspect / DevTools / View Source / Save Page / Address Bar shortcuts (Chrome, Firefox, Edge)
       const isDevtoolsShortcut =
         e.key === 'F12' ||
+        (e.shiftKey && e.key === 'F2') ||
         (ctrlOrMeta && ['u', 's', 'l'].includes(key)) ||
-        (ctrlOrMeta && e.shiftKey && ['i', 'j', 'c', 'k'].includes(key));
+        (ctrlOrMeta && e.shiftKey && ['i', 'j', 'c', 'k', 'm'].includes(key));
 
       if (isDevtoolsShortcut) {
         e.preventDefault();
@@ -617,7 +774,7 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
         return;
       }
 
-      // 3. Copy / Cut / Paste / Select All shortcuts outside allowed inputs
+      // 3. Copy / Cut / Paste / Select All shortcuts
       if (ctrlOrMeta && ['c', 'x', 'v', 'a'].includes(key)) {
         e.preventDefault();
         e.stopPropagation();
@@ -628,12 +785,12 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       }
     };
 
-    // Some OS intercept PrintScreen on keydown and only deliver keyup to browser
+    // Chrome, Firefox & Edge often deliver PrintScreen only on keyup (after OS intercepts keydown)
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === 'PrintScreen' || e.code === 'PrintScreen') {
+      if (e.key === 'PrintScreen' || e.code === 'PrintScreen' || e.keyCode === 44) {
         e.preventDefault();
         e.stopPropagation();
-        triggerScreenshotShield('Tombol PrintScreen (tangkapan layar) terdeteksi');
+        triggerScreenshotShield('Tombol PrintScreen (tangkapan layar browser) terdeteksi');
       }
     };
 
@@ -663,6 +820,7 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
           const widthGap = window.outerWidth - window.innerWidth;
           const heightGap = window.outerHeight - window.innerHeight;
           if (widthGap > 220 || heightGap > 240) {
+            engageInstantBlackout();
             setPrivacyCurtainReason('Panel pengembang (DevTools) terdeteksi terbuka pada browser.');
             void reportViolation(
               'devtools_attempt',
@@ -679,6 +837,8 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
     document.addEventListener('cut', onClipboardBlocked, true);
     document.addEventListener('paste', onClipboardBlocked, true);
     document.addEventListener('dragstart', onDragStart, true);
+    document.addEventListener('touchstart', onMultiFingerTouch, { capture: true, passive: false });
+    document.addEventListener('touchmove', onMultiFingerTouch, { capture: true, passive: false });
     window.addEventListener('pagehide', onPageHide);
     window.addEventListener('blur', onWindowBlur);
     window.addEventListener('beforeunload', onBeforeUnload);
@@ -691,9 +851,11 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
 
     return () => {
       clearTimeout(enableTimer);
+      if (preScreenshotResetTimerRef.current) clearTimeout(preScreenshotResetTimerRef.current);
       if (devtoolsCheckInterval) clearInterval(devtoolsCheckInterval);
       if (tabChannel) tabChannel.close();
       monitoringEnabledRef.current = false;
+      releaseInstantBlackout();
       document.body.style.overflow = prevOverflow;
       document.body.style.overscrollBehavior = prevOverscroll;
       document.removeEventListener('visibilitychange', onVisibilityChange);
@@ -703,6 +865,8 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       document.removeEventListener('cut', onClipboardBlocked, true);
       document.removeEventListener('paste', onClipboardBlocked, true);
       document.removeEventListener('dragstart', onDragStart, true);
+      document.removeEventListener('touchstart', onMultiFingerTouch, true);
+      document.removeEventListener('touchmove', onMultiFingerTouch, true);
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('beforeunload', onBeforeUnload);
@@ -713,7 +877,14 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       window.removeEventListener('keyup', onKeyUp, true);
       window.removeEventListener('contextmenu', onContextMenu);
     };
-  }, [stage, fullscreenSupported, reportViolation, onNotify]);
+  }, [
+    stage,
+    fullscreenSupported,
+    reportViolation,
+    onNotify,
+    engageInstantBlackout,
+    releaseInstantBlackout,
+  ]);
 
   async function handleValidateToken(e: FormEvent) {
     e.preventDefault();
@@ -778,6 +949,7 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
   async function handleReturnToFullscreen() {
     setWarningModal(null);
     setPrivacyCurtainReason(null);
+    releaseInstantBlackout();
     let ok = isDocumentFullscreen();
     if (!ok) {
       try {
@@ -955,30 +1127,48 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
           </div>
         )}
 
-        {/* Embedded Google Form Area + Dynamic Forensic Anti-Leak Watermark + Instant Blackout Shields */}
+        {/* Embedded Google Form Area + Dynamic Forensic Anti-Leak Watermark + 0ms Instant Blackout Shields */}
         <main className="flex-1 relative bg-white overflow-hidden">
           <iframe
+            ref={examIframeRef}
             src={embedUrl}
             title="Lembar Soal Ujian Terkunci"
-            className={`w-full h-full border-0 transition-opacity duration-75 ${
+            className={`w-full h-full border-0 ${
               shieldExamContent ? 'opacity-0 pointer-events-none invisible' : 'opacity-100 visible'
             }`}
             sandbox="allow-forms allow-scripts allow-same-origin"
             referrerPolicy="no-referrer"
           />
 
+          {/* 0ms Synchronous DOM Blackout Layer (Blocks frame capture before React re-renders) */}
+          <div
+            ref={instantBlackoutRef}
+            style={{ display: 'none' }}
+            aria-hidden="true"
+            className="absolute inset-0 z-20 bg-[#0B1F3A] text-white items-center justify-center p-6 text-center"
+          >
+            <div className="space-y-2 max-w-sm">
+              <div className="text-sm font-extrabold uppercase tracking-wide text-red-300">
+                Layar Dilindungi — UJIAN LOCK SMESA
+              </div>
+              <p className="text-xs text-blue-100">
+                Tangkapan layar (screenshot), cetak soal, dan perpindahan jendela dilarang selama ujian.
+              </p>
+            </div>
+          </div>
+
           {/* Dynamic Forensic Anti-Screenshot / Anti-Photo Identity Overlay (pointer-events-none) */}
           {!shieldExamContent && (
             <div
               aria-hidden="true"
-              className="pointer-events-none select-none absolute inset-0 z-10 overflow-hidden grid grid-cols-2 sm:grid-cols-3 gap-6 p-4 opacity-[0.065]"
+              className="pointer-events-none select-none absolute inset-0 z-10 overflow-hidden grid grid-cols-2 sm:grid-cols-4 gap-4 p-3 opacity-[0.095]"
             >
-              {Array.from({ length: 12 }).map((_, idx) => (
+              {Array.from({ length: 16 }).map((_, idx) => (
                 <div
                   key={idx}
-                  className="flex items-center justify-center -rotate-24 text-[11px] sm:text-xs font-mono font-bold text-slate-900 whitespace-nowrap"
+                  className="flex items-center justify-center -rotate-24 text-[10px] sm:text-xs font-mono font-bold text-slate-900 whitespace-nowrap"
                 >
-                  {watermarkText}
+                  SMESA · {watermarkText}
                 </div>
               ))}
             </div>
@@ -1108,8 +1298,8 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
                   {warningModal.level === 2 ? (
                     <>
                       <strong>PERINGATAN TERAKHIR!</strong> Satu pelanggaran lagi akan{' '}
-                      <strong>MENGUNCI UJIAN ANDA OTOMATIS</strong> dan Anda wajib meminta{' '}
-                      <strong>TOKEN BARU</strong> kepada pengawas.
+                      <strong>MENGUNCI UJIAN ANDA OTOMATIS</strong>. Anda harus melapor kepada{' '}
+                      <strong>pengawas / admin</strong> untuk membuka kembali kunci ujian.
                     </>
                   ) : (
                     <>
@@ -1170,9 +1360,38 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
   }
 
   // =========================================================================
-  // LOCKED SCREEN (3RD VIOLATION OR PROCTOR FORCE-LOCK — IFRAME UNMOUNTED)
+  // LOCKED SCREEN (DIRECT 1-CLICK UNLOCK BY PENGAWAS / ADMIN — NO TOKEN NEEDED)
   // =========================================================================
   if (stage === 'LOCKED' && student && exam) {
+    const handleCheckUnlockNow = async () => {
+      if (!bearerToken) return;
+      setCheckingUnlock(true);
+      setUnlockError('');
+      try {
+        const res = await apiRequest<{ session: ExamSession }>('/api/student/session', {
+          token: bearerToken,
+        });
+        if (res.session && res.session.status !== 'LOCKED') {
+          setSession(res.session);
+          setUnlockReadyHint('');
+          setLockedReasonNotice('');
+          setFullscreenBreach(false);
+          setPrivacyCurtainReason(null);
+          setShowManualTokenBox(false);
+          setStage(res.session.status === 'COMPLETED' ? 'COMPLETED' : 'INSTRUCTIONS');
+          if (res.session.status !== 'COMPLETED') {
+            onNotify('success', 'Kunci ujian sudah dibuka oleh pengawas/admin! Silakan lanjutkan ujian.');
+          }
+        } else {
+          setUnlockError('Sesi masih terkunci. Silakan minta pengawas/admin menekan tombol Buka Kunci.');
+        }
+      } catch {
+        setUnlockError('Gagal memeriksa status sesi. Pastikan koneksi internet aktif lalu coba lagi.');
+      } finally {
+        setCheckingUnlock(false);
+      }
+    };
+
     return (
       <div className="exam-shield-root min-h-[100dvh] bg-[#0B1F3A] flex items-center justify-center p-4 sm:p-6">
         <div className="bg-white rounded-2xl max-w-lg w-full border-2 border-red-500/30 shadow-2xl overflow-hidden">
@@ -1186,7 +1405,7 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
               </div>
               <h1 className="text-xl sm:text-2xl font-black tracking-tight mt-0.5">UJIAN TERKUNCI</h1>
               <p className="text-xs text-red-100 mt-0.5">
-                Akses lembar soal ditutup & token sebelumnya otomatis invalid
+                Akses lembar soal ditutup sementara hingga dibuka oleh pengawas atau admin
               </p>
             </div>
           </div>
@@ -1194,7 +1413,7 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
           <div className="p-5 sm:p-6 space-y-5">
             <div className="p-4 rounded-xl bg-red-50 border border-red-200 space-y-1.5">
               <p className="text-base font-extrabold text-red-900">
-                Silakan hubungi pengawas untuk mendapatkan TOKEN BARU.
+                Silakan hubungi pengawas atau admin untuk membuka kunci ujian Anda.
               </p>
               {lockedReasonNotice && (
                 <p className="text-xs text-red-800 font-medium">{lockedReasonNotice}</p>
@@ -1207,43 +1426,77 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
               </p>
             </div>
 
+            <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 leading-relaxed space-y-1.5">
+              <div className="font-bold flex items-center gap-2 text-blue-950">
+                <Info className="w-4 h-4 shrink-0 text-blue-700" />
+                <span>Tidak Perlu Memasukkan Token Baru</span>
+              </div>
+              <p>
+                Begitu pengawas atau admin menekan tombol <strong>Buka Kunci</strong> pada menu Detail Peserta,
+                layar ini akan terbuka secara otomatis agar Anda dapat langsung melanjutkan ujian.
+              </p>
+            </div>
+
             {unlockReadyHint && (
-              <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 font-semibold flex items-start gap-2.5">
-                <Info className="w-4 h-4 shrink-0 mt-0.5 text-blue-700" />
+              <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 font-semibold flex items-start gap-2.5">
+                <Info className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
                 <span>{unlockReadyHint}</span>
               </div>
             )}
 
-            <form onSubmit={handleUnlockWithNewToken} className="space-y-3 pt-2 border-t border-slate-100">
-              <label htmlFor="unlock-token-input" className="block text-xs font-bold text-slate-800">
-                Masukkan TOKEN BUKA KUNCI dari Pengawas
-              </label>
-              {unlockError && (
-                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-semibold">
-                  {unlockError}
-                </div>
-              )}
-              <input
-                id="unlock-token-input"
-                type="text"
-                required
-                autoComplete="off"
-                value={unlockCode}
-                onChange={(e) => setUnlockCode(e.target.value.toUpperCase())}
-                placeholder="Contoh: UNLK-XXXXXX"
-                className="w-full min-h-[48px] px-4 py-3 text-base font-mono tracking-wider uppercase border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
-              />
-              <button
-                type="submit"
-                disabled={unlockSubmitting}
-                className="w-full min-h-[48px] py-3 px-4 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-sm font-bold transition-colors"
-              >
-                {unlockSubmitting ? 'Memvalidasi Token Baru...' : 'Buka Kunci & Lanjutkan Ujian'}
-              </button>
-            </form>
+            {unlockError && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-semibold">
+                {unlockError}
+              </div>
+            )}
 
-            <div className="pt-2 flex flex-wrap justify-between items-center gap-2 text-xs text-slate-500">
-              <span className="font-semibold text-red-700">Status: TERKUNCI</span>
+            <button
+              type="button"
+              onClick={handleCheckUnlockNow}
+              disabled={checkingUnlock}
+              className="w-full min-h-[48px] py-3 px-4 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-bold transition-colors flex items-center justify-center gap-2"
+            >
+              <RefreshCw className={`w-4 h-4 ${checkingUnlock ? 'animate-spin' : ''}`} />
+              {checkingUnlock ? 'Memeriksa Status Buka Kunci...' : 'Cek Status & Lanjutkan Ujian'}
+            </button>
+
+            {/* Optional collapsible manual unlock token fallback */}
+            <div className="pt-2 border-t border-slate-100 space-y-3">
+              <button
+                type="button"
+                onClick={() => setShowManualTokenBox((prev) => !prev)}
+                className="text-xs font-medium text-slate-500 hover:text-slate-800 underline"
+              >
+                {showManualTokenBox
+                  ? 'Sembunyikan input token manual'
+                  : 'Punya Token Buka Kunci manual dari pengawas? (Opsional)'}
+              </button>
+
+              {showManualTokenBox && (
+                <form onSubmit={handleUnlockWithNewToken} className="space-y-2.5 pt-1">
+                  <input
+                    id="unlock-token-input"
+                    type="text"
+                    required
+                    autoComplete="off"
+                    value={unlockCode}
+                    onChange={(e) => setUnlockCode(e.target.value.toUpperCase())}
+                    placeholder="Contoh: UNLK-XXXXXX"
+                    className="w-full min-h-[46px] px-4 py-2.5 text-base font-mono tracking-wider uppercase border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                  />
+                  <button
+                    type="submit"
+                    disabled={unlockSubmitting}
+                    className="w-full min-h-[44px] py-2.5 px-4 rounded-xl bg-slate-800 hover:bg-slate-900 disabled:opacity-50 text-white text-xs font-bold transition-colors"
+                  >
+                    {unlockSubmitting ? 'Memvalidasi Token...' : 'Buka dengan Token Manual'}
+                  </button>
+                </form>
+              )}
+            </div>
+
+            <div className="pt-1 flex flex-wrap justify-between items-center gap-2 text-xs text-slate-500">
+              <span className="font-semibold text-red-700">Status: TERKUNCI (Menunggu Pengawas)</span>
               <button
                 type="button"
                 onClick={resetToGate}
@@ -1374,7 +1627,7 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
                   <li>
                     Pelanggaran ke-1 & ke-2 langsung menyembunyikan layar soal dan menampilkan{' '}
                     <strong>Peringatan Resmi</strong>. Pelanggaran ke-3 <strong>mengunci ujian otomatis</strong>{' '}
-                    (wajib minta <strong>TOKEN BARU</strong> ke pengawas).
+                    hingga dibuka kembali oleh pengawas atau admin.
                   </li>
                   <li>
                     Pastikan sudah menekan tombol <strong>Kirim (Submit)</strong> di dalam formulir soal sebelum
@@ -1490,8 +1743,9 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
                 dengan watermark identitas siswa dan peringatan tegas.
               </p>
               <p>
-                <strong>4. Jika Sesi Terkunci:</strong> Segera lapor ke pengawas ruang untuk menerima{' '}
-                <strong>TOKEN BUKA KUNCI</strong>, lalu masukkan langsung pada layar terkunci untuk melanjutkan.
+                <strong>4. Jika Sesi Terkunci:</strong> Segera lapor ke pengawas ruang atau admin agar menekan
+                tombol <strong>Buka Kunci</strong>. Layar Anda akan terbuka otomatis dan langsung dapat
+                melanjutkan ujian tanpa perlu memasukkan token baru.
               </p>
             </div>
             <button

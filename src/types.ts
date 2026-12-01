@@ -93,14 +93,19 @@ export interface Exam {
 
 export type TokenScopeType = 'EXAM' | 'SUBJECT' | 'ALL_EXAMS';
 
+export type TokenUsageMode = 'SINGLE_STUDENT' | 'MULTI_STUDENT';
+
 export interface TokenRecord {
   id: string;
   code: string;
   scope_type?: TokenScopeType; // defaults to 'EXAM' for legacy tokens
+  usage_mode?: TokenUsageMode; // defaults to 'SINGLE_STUDENT' for legacy tokens
   exam_id: string | null; // null when scope_type is 'ALL_EXAMS' or 'SUBJECT'
   target_subject?: string | null; // populated when scope_type === 'SUBJECT'
-  student_id: string | null; // null = binds on first use, non-null = personal token
+  student_id: string | null; // null = binds on first use (SINGLE_STUDENT) or shared (MULTI_STUDENT)
   used_by_student_id: string | null;
+  used_by_student_ids?: string[]; // unique student IDs who entered using a MULTI_STUDENT token
+  usage_count?: number;
   status: TokenStatus;
   is_unlock_token: boolean;
   expires_at: string;
@@ -211,6 +216,8 @@ export interface EnrichedViolation extends Violation {
 export interface EnrichedToken extends TokenRecord {
   exam_nama: string;
   scope_label: string;
+  usage_mode: TokenUsageMode;
+  usage_count: number;
   assigned_student_nama: string | null;
   assigned_student_nis: string | null;
   used_by_student_nama: string | null;
