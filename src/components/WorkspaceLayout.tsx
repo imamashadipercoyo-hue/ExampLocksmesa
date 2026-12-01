@@ -196,15 +196,15 @@ export function WorkspaceLayout({
   );
 
   return (
-    <div className="min-h-screen bg-slate-50 flex">
+    <div className="min-h-screen bg-slate-50 flex print:bg-white print:block">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:block w-64 shrink-0 sticky top-0 h-screen">
+      <aside className="hidden lg:block w-64 shrink-0 sticky top-0 h-screen print:hidden">
         {sidebarContent}
       </aside>
 
       {/* Mobile Drawer */}
       {mobileNavOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
+        <div className="fixed inset-0 z-50 lg:hidden flex print:hidden">
           <div className="w-64 h-full shrink-0 relative">
             {sidebarContent}
             <button
@@ -226,12 +226,12 @@ export function WorkspaceLayout({
       {/* Main Content Viewport */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Top Breadcrumb Bar */}
-        <header className="h-16 bg-white border-b border-slate-200 px-5 lg:px-8 flex items-center justify-between gap-4 sticky top-0 z-20">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="h-14 sm:h-16 bg-white border-b border-slate-200 px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-3 sm:gap-4 sticky top-0 z-20 print:hidden">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-2 -ml-2 rounded-lg text-slate-600 hover:bg-slate-100"
+              className="lg:hidden min-h-[44px] min-w-[44px] -ml-2 rounded-lg text-slate-600 hover:bg-slate-100 flex items-center justify-center"
               aria-label="Buka menu navigasi"
             >
               <Menu className="w-5 h-5" />
@@ -245,7 +245,7 @@ export function WorkspaceLayout({
             </div>
           </div>
 
-          <div className="flex items-center gap-4 shrink-0">
+          <div className="flex items-center gap-3 sm:gap-4 shrink-0">
             {/* Real WebSocket connection state (authentic live telemetry) */}
             <div className="flex items-center gap-1.5 text-xs font-medium whitespace-nowrap">
               {realtimeConnected ? (
@@ -277,7 +277,7 @@ export function WorkspaceLayout({
         </header>
 
         {/* Active View Content */}
-        <main className="flex-1 p-5 lg:p-8 max-w-[1440px] w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto print:p-0 print:max-w-none">
           {!snapshot ? (
             <div className="py-16 text-center text-sm text-slate-500">
               Menghubungkan ke server realtime UJIAN LOCK SMESA...
@@ -293,7 +293,12 @@ export function WorkspaceLayout({
                 />
               )}
               {activeTab === 'monitoring' && (
-                <MonitoringView snapshot={snapshot} onSelectSession={setSelectedSessionId} />
+                <MonitoringView
+                  snapshot={snapshot}
+                  currentUser={user}
+                  onSelectSession={setSelectedSessionId}
+                  onNotify={onNotify}
+                />
               )}
               {activeTab === 'violations' && (
                 <ViolationsView snapshot={snapshot} onSelectSession={setSelectedSessionId} />

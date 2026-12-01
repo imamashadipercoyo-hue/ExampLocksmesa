@@ -19,3 +19,63 @@
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+/* Active Student Exam Lock Shield (Mobile HP + Tablet + Desktop) */
+.exam-shield-root {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+  touch-action: manipulation;
+}
+
+.exam-shield-root img {
+  -webkit-user-drag: none;
+  pointer-events: none;
+}
+
+@media print {
+  @page {
+    size: A4 landscape;
+    margin: 12mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  /* Block Print / Save-as-PDF completely while a student is inside ACTIVE_EXAM */
+  body.exam-active-lock #root {
+    display: none !important;
+  }
+
+  body.exam-active-lock::after {
+    content: "UJIAN LOCK SMESA — Pencetakan, simpan PDF, dan tangkapan layar lembar soal dilarang keras selama ujian berlangsung.";
+    display: block;
+    padding: 48px 24px;
+    text-align: center;
+    font-family: var(--font-display);
+    font-size: 18px;
+    font-weight: 800;
+    color: #991b1b;
+    border: 2px solid #991b1b;
+    border-radius: 12px;
+    margin: 24px;
+  }
+
+  thead {
+    display: table-header-group;
+  }
+
+  tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}
+
+

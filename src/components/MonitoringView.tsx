@@ -1,12 +1,24 @@
-import { useMemo, useState } from 'react';
-import { Search, Unlock } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  FileSpreadsheet,
+  Filter,
+  Printer,
+  RotateCcw,
+  Search,
+  Unlock,
+  X,
+} from 'lucide-react';
 import { formatTime } from '../lib/api';
-import type { DashboardSnapshot, SessionStatus } from '../types';
+import { downloadExcelWorkbook } from '../lib/excel';
+import type { DashboardSnapshot, EnrichedSession, SessionStatus, StaffUser } from '../types';
+import { BrandMark } from './BrandMark';
 import { SessionStatusText } from './StatusIndicator';
 
 interface MonitoringViewProps {
   snapshot: DashboardSnapshot;
+  currentUser: StaffUser;
   onSelectSession: (sessionId: string) => void;
+  onNotify?: (severity: 'success' | 'info' | 'warning' | 'danger', message: string) => void;
 }
 
 const STATUS_FILTERS: Array<{ key: 'ALL' | SessionStatus; label: string }> = [
@@ -18,164 +30,987 @@ const STATUS_FILTERS: Array<{ key: 'ALL' | SessionStatus; label: string }> = [
   { key: 'NOT_STARTED', label: 'Belum Mulai' },
 ];
 
-export function MonitoringView({ snapshot, onSelectSession }: MonitoringViewProps) {
+const STATUS_LABELS: Record<SessionStatus, string> = {
+  ACTIVE: 'Aktif',
+  WARNING: 'Warning',
+  LOCKED: 'Terkunci',
+  COMPLETED: 'Selesai',
+  NOT_STARTED: 'Belum Mulai',
+};
+
+interface MajorOption {
+  value: string;
+  label: string;
+  matchTokens: string[];
+}
+
+function normalizeText(value: string | null | undefined): string {
+  return String(value ?? '').trim().toLowerCase();
+}
+
+function sanitizeFileSegment(value: string): string {
+  return value
+    .replace(/[^a-zA-Z0-9_-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 32);
+}
+
+interface ReportStats {
+  total: number;
+  active: number;
+  warning: number;
+  locked: number;
+  completed: number;
+  notStarted: number;
+  totalViolations: number;
+}
+
+interface MonitoringReportDocumentProps {
+  rows: EnrichedSession[];
+  stats: ReportStats;
+  jurusanLabel: string;
+  kelasLabel: string;
+  examLabel: string;
+  statusLabel: string;
+  searchQuery: string;
+  roomNote: string;
+  headOfCommittee: string;
+  printedAt: Date;
+  currentUser: StaffUser;
+}
+
+function MonitoringReportDocument({
+  rows,
+  stats,
+  jurusanLabel,
+  kelasLabel,
+  examLabel,
+  statusLabel,
+  searchQuery,
+  roomNote,
+  headOfCommittee,
+  printedAt,
+  currentUser,
+}: MonitoringReportDocumentProps) {
+  const printedDateLong = printedAt.toLocaleDateString('id-ID', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
+  const printedDateTime = printedAt.toLocaleString('id-ID', {
+    day: '2-digit',
+    month: 'long',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+
+  return (
+    <div className="bg-white text-slate-900 text-xs leading-relaxed">
+      {/* Official School Letterhead */}
+      <div className="flex items-center justify-between gap-4 pb-3 border-b-2 border-[#0B1F3A]">
+        <div className="flex items-center gap-3.5">
+          <BrandMark size="md" />
+          <div>
+            <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+              Pemerintah Provinsi Jawa Timur • Dinas Pendidikan
+            </div>
+            <div className="text-base font-extrabold text-[#0B1F3A] tracking-tight">
+              SMK NEGERI 1 JEMBER — UJIAN LOCK SMESA
+            </div>
+            <div className="text-[11px] text-slate-600">
+              Laporan Monitoring Peserta Ujian Realtime • Ujian Tertib, Data Terpantau, Integritas Terjaga
+            </div>
+          </div>
+        </div>
+        <div className="text-right text-[11px] text-slate-600 shrink-0">
+          <div className="font-semibold text-[#0B1F3A]">Waktu Cetak</div>
+          <div className="font-mono tabular-nums">{printedDateTime} WIB</div>
+          <div className="mt-0.5">
+            Petugas: <span className="font-semibold text-slate-800">{currentUser.full_name}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Active Filter Summary Grid */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-x-6 gap-y-2 py-3 border-b border-slate-200 text-[11px]">
+        <div>
+          <span className="text-slate-500">Jurusan:</span>{' '}
+          <span className="font-semibold text-slate-900">{jurusanLabel}</span>
+        </div>
+        <div>
+          <span className="text-slate-500">Kelas:</span>{' '}
+          <span className="font-semibold text-slate-900">{kelasLabel}</span>
+        </div>
+        <div>
+          <span className="text-slate-500">Ujian:</span>{' '}
+          <span className="font-semibold text-slate-900">{examLabel}</span>
+        </div>
+        <div>
+          <span className="text-slate-500">Status:</span>{' '}
+          <span className="font-semibold text-slate-900">{statusLabel}</span>
+        </div>
+        {roomNote.trim() && (
+          <div className="col-span-2">
+            <span className="text-slate-500">Ruang / Catatan:</span>{' '}
+            <span className="font-semibold text-slate-900">{roomNote.trim()}</span>
+          </div>
+        )}
+        {searchQuery.trim() && (
+          <div className="col-span-2">
+            <span className="text-slate-500">Kata Kunci:</span>{' '}
+            <span className="font-semibold text-slate-900">&ldquo;{searchQuery.trim()}&rdquo;</span>
+          </div>
+        )}
+      </div>
+
+      {/* Filtered Summary Strip */}
+      <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 py-3">
+        <div className="border border-slate-300 rounded px-2.5 py-1.5">
+          <div className="text-[10px] text-slate-500 uppercase font-semibold">Total Peserta</div>
+          <div className="text-sm font-extrabold font-mono tabular-nums text-[#0B1F3A]">{stats.total}</div>
+        </div>
+        <div className="border border-slate-300 rounded px-2.5 py-1.5">
+          <div className="text-[10px] text-slate-500 uppercase font-semibold">Aktif</div>
+          <div className="text-sm font-extrabold font-mono tabular-nums text-emerald-700">{stats.active}</div>
+        </div>
+        <div className="border border-slate-300 rounded px-2.5 py-1.5">
+          <div className="text-[10px] text-slate-500 uppercase font-semibold">Warning</div>
+          <div className="text-sm font-extrabold font-mono tabular-nums text-amber-700">{stats.warning}</div>
+        </div>
+        <div className="border border-slate-300 rounded px-2.5 py-1.5">
+          <div className="text-[10px] text-slate-500 uppercase font-semibold">Terkunci</div>
+          <div className="text-sm font-extrabold font-mono tabular-nums text-red-700">{stats.locked}</div>
+        </div>
+        <div className="border border-slate-300 rounded px-2.5 py-1.5">
+          <div className="text-[10px] text-slate-500 uppercase font-semibold">Selesai</div>
+          <div className="text-sm font-extrabold font-mono tabular-nums text-blue-700">{stats.completed}</div>
+        </div>
+        <div className="border border-slate-300 rounded px-2.5 py-1.5">
+          <div className="text-[10px] text-slate-500 uppercase font-semibold">Total Pelanggaran</div>
+          <div className="text-sm font-extrabold font-mono tabular-nums text-slate-900">
+            {stats.totalViolations}
+          </div>
+        </div>
+      </div>
+
+      {/* Report Data Table */}
+      <table className="w-full text-left border-collapse border border-slate-300 text-[11px]">
+        <thead>
+          <tr className="bg-[#0B1F3A] text-white">
+            <th className="py-2 px-2 border border-slate-400 text-center w-8">No</th>
+            <th className="py-2 px-2 border border-slate-400">NIS</th>
+            <th className="py-2 px-2 border border-slate-400">Nama Siswa</th>
+            <th className="py-2 px-2 border border-slate-400">Kelas</th>
+            <th className="py-2 px-2 border border-slate-400">Jurusan</th>
+            <th className="py-2 px-2 border border-slate-400">Ujian / Mapel</th>
+            <th className="py-2 px-2 border border-slate-400 text-center">Mulai</th>
+            <th className="py-2 px-2 border border-slate-400 text-center">Status</th>
+            <th className="py-2 px-2 border border-slate-400 text-center">Pelanggaran</th>
+            <th className="py-2 px-2 border border-slate-400">Aktivitas Terakhir</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.length === 0 ? (
+            <tr>
+              <td colSpan={10} className="py-6 px-3 text-center text-slate-500 border border-slate-300">
+                Tidak ada data peserta yang sesuai dengan filter laporan.
+              </td>
+            </tr>
+          ) : (
+            rows.map((s, index) => (
+              <tr
+                key={s.session_id}
+                className={
+                  s.status === 'LOCKED'
+                    ? 'bg-red-50'
+                    : index % 2 === 1
+                    ? 'bg-slate-50/70'
+                    : 'bg-white'
+                }
+              >
+                <td className="py-1.5 px-2 border border-slate-300 text-center font-mono tabular-nums">
+                  {index + 1}
+                </td>
+                <td className="py-1.5 px-2 border border-slate-300 font-mono tabular-nums whitespace-nowrap">
+                  {s.student_nis}
+                </td>
+                <td className="py-1.5 px-2 border border-slate-300 font-semibold text-slate-900">
+                  {s.student_nama}
+                </td>
+                <td className="py-1.5 px-2 border border-slate-300 whitespace-nowrap font-medium">
+                  {s.student_kelas}
+                </td>
+                <td className="py-1.5 px-2 border border-slate-300">{s.student_jurusan || '—'}</td>
+                <td className="py-1.5 px-2 border border-slate-300">
+                  <div className="font-medium text-slate-900">{s.exam_mapel}</div>
+                  <div className="text-[10px] text-slate-500">{s.exam_nama}</div>
+                </td>
+                <td className="py-1.5 px-2 border border-slate-300 text-center font-mono tabular-nums whitespace-nowrap">
+                  {formatTime(s.started_at)}
+                </td>
+                <td className="py-1.5 px-2 border border-slate-300 text-center font-semibold whitespace-nowrap">
+                  <span
+                    className={
+                      s.status === 'LOCKED'
+                        ? 'text-red-700'
+                        : s.status === 'WARNING'
+                        ? 'text-amber-700'
+                        : s.status === 'ACTIVE'
+                        ? 'text-emerald-700'
+                        : s.status === 'COMPLETED'
+                        ? 'text-blue-700'
+                        : 'text-slate-600'
+                    }
+                  >
+                    {STATUS_LABELS[s.status]}
+                  </span>
+                </td>
+                <td className="py-1.5 px-2 border border-slate-300 text-center font-mono tabular-nums font-bold">
+                  {s.violation_count}/3
+                </td>
+                <td className="py-1.5 px-2 border border-slate-300">
+                  <div>{s.last_activity || '—'}</div>
+                  <div className="text-[10px] font-mono text-slate-500">
+                    {formatTime(s.last_activity_at)}
+                  </div>
+                </td>
+              </tr>
+            ))
+          )}
+        </tbody>
+      </table>
+
+      {/* Official Signature Footer */}
+      <div className="mt-8 grid grid-cols-2 gap-8 text-[11px] break-inside-avoid">
+        <div className="text-center">
+          <div className="text-slate-600">Mengetahui,</div>
+          <div className="font-semibold text-slate-900">Ketua Panitia Ujian SMK Negeri 1 Jember</div>
+          <div className="h-16" />
+          <div className="font-bold text-slate-900 underline underline-offset-4">
+            {headOfCommittee.trim() || '................................................'}
+          </div>
+          <div className="text-[10px] text-slate-500 mt-0.5">NIP. ........................................</div>
+        </div>
+        <div className="text-center">
+          <div className="text-slate-600">Jember, {printedDateLong}</div>
+          <div className="font-semibold text-slate-900">
+            {currentUser.role === 'ADMIN' ? 'Administrator / Panitia Ujian' : 'Pengawas Ruang Ujian'}
+          </div>
+          <div className="h-16" />
+          <div className="font-bold text-slate-900 underline underline-offset-4">
+            {currentUser.full_name}
+          </div>
+          <div className="text-[10px] text-slate-500 mt-0.5">
+            Username: {currentUser.username} ({currentUser.role})
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function MonitoringView({
+  snapshot,
+  currentUser,
+  onSelectSession,
+  onNotify,
+}: MonitoringViewProps) {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'ALL' | SessionStatus>('ALL');
+  const [jurusanFilter, setJurusanFilter] = useState('ALL');
+  const [kelasFilter, setKelasFilter] = useState('ALL');
   const [examFilter, setExamFilter] = useState('ALL');
+  const [exportingExcel, setExportingExcel] = useState(false);
+
+  // Print preview modal state
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [roomNote, setRoomNote] = useState('');
+  const [headOfCommittee, setHeadOfCommittee] = useState('');
+  const [printedAt, setPrintedAt] = useState<Date>(() => new Date());
+
+  // Build deduplicated Jurusan options from master majors + students + sessions
+  const majorOptions = useMemo<MajorOption[]>(() => {
+    const map = new Map<string, MajorOption>();
+
+    for (const m of snapshot.majors || []) {
+      const nama = m.nama_jurusan?.trim();
+      const kode = m.kode?.trim();
+      if (!nama) continue;
+      const key = normalizeText(nama);
+      const tokens = new Set<string>([key]);
+      if (kode) tokens.add(normalizeText(kode));
+      map.set(key, {
+        value: nama,
+        label: kode && normalizeText(kode) !== key ? `${kode} — ${nama}` : nama,
+        matchTokens: Array.from(tokens),
+      });
+    }
+
+    const extraJurusan: string[] = [];
+    for (const st of snapshot.students || []) {
+      if (st.jurusan?.trim()) extraJurusan.push(st.jurusan.trim());
+    }
+    for (const s of snapshot.sessions || []) {
+      if (s.student_jurusan?.trim()) extraJurusan.push(s.student_jurusan.trim());
+    }
+
+    for (const raw of extraJurusan) {
+      const norm = normalizeText(raw);
+      if (!norm) continue;
+      const alreadyMatched = Array.from(map.values()).some((opt) =>
+        opt.matchTokens.includes(norm)
+      );
+      if (!alreadyMatched) {
+        map.set(norm, {
+          value: raw,
+          label: raw,
+          matchTokens: [norm],
+        });
+      }
+    }
+
+    return Array.from(map.values()).sort((a, b) =>
+      a.label.localeCompare(b.label, 'id-ID', { sensitivity: 'base' })
+    );
+  }, [snapshot.majors, snapshot.students, snapshot.sessions]);
+
+  const selectedMajorOption = useMemo(
+    () => majorOptions.find((m) => m.value === jurusanFilter) || null,
+    [majorOptions, jurusanFilter]
+  );
+
+  const matchesMajor = (rawJurusan: string | null | undefined): boolean => {
+    if (jurusanFilter === 'ALL') return true;
+    const norm = normalizeText(rawJurusan);
+    if (!norm) return false;
+    if (selectedMajorOption) {
+      return selectedMajorOption.matchTokens.includes(norm);
+    }
+    return norm === normalizeText(jurusanFilter);
+  };
+
+  // Build deduplicated Kelas options (narrowed automatically by selected Jurusan)
+  const kelasOptions = useMemo<string[]>(() => {
+    const set = new Set<string>();
+    for (const st of snapshot.students || []) {
+      if (!st.kelas?.trim()) continue;
+      if (jurusanFilter !== 'ALL' && !matchesMajor(st.jurusan)) continue;
+      set.add(st.kelas.trim());
+    }
+    for (const s of snapshot.sessions || []) {
+      if (!s.student_kelas?.trim()) continue;
+      if (jurusanFilter !== 'ALL' && !matchesMajor(s.student_jurusan)) continue;
+      set.add(s.student_kelas.trim());
+    }
+    return Array.from(set).sort((a, b) =>
+      a.localeCompare(b, 'id-ID', { numeric: true, sensitivity: 'base' })
+    );
+  }, [snapshot.students, snapshot.sessions, jurusanFilter, selectedMajorOption]);
+
+  // Reset kelasFilter automatically if selected class is no longer in the active Jurusan
+  useEffect(() => {
+    if (kelasFilter !== 'ALL' && !kelasOptions.includes(kelasFilter)) {
+      setKelasFilter('ALL');
+    }
+  }, [kelasFilter, kelasOptions]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return snapshot.sessions.filter((s) => {
       if (statusFilter !== 'ALL' && s.status !== statusFilter) return false;
+      if (jurusanFilter !== 'ALL' && !matchesMajor(s.student_jurusan)) return false;
+      if (kelasFilter !== 'ALL' && normalizeText(s.student_kelas) !== normalizeText(kelasFilter)) {
+        return false;
+      }
       if (examFilter !== 'ALL' && s.exam_id !== examFilter) return false;
       if (!q) return true;
       return (
         s.student_nama.toLowerCase().includes(q) ||
         s.student_nis.toLowerCase().includes(q) ||
         s.student_kelas.toLowerCase().includes(q) ||
-        s.exam_nama.toLowerCase().includes(q)
+        (s.student_jurusan || '').toLowerCase().includes(q) ||
+        s.exam_nama.toLowerCase().includes(q) ||
+        s.exam_mapel.toLowerCase().includes(q)
       );
     });
-  }, [snapshot.sessions, search, statusFilter, examFilter]);
+  }, [snapshot.sessions, search, statusFilter, jurusanFilter, kelasFilter, examFilter, selectedMajorOption]);
+
+  const reportStats = useMemo<ReportStats>(() => {
+    let active = 0;
+    let warning = 0;
+    let locked = 0;
+    let completed = 0;
+    let notStarted = 0;
+    let totalViolations = 0;
+
+    for (const s of filtered) {
+      if (s.status === 'ACTIVE') active += 1;
+      else if (s.status === 'WARNING') warning += 1;
+      else if (s.status === 'LOCKED') locked += 1;
+      else if (s.status === 'COMPLETED') completed += 1;
+      else notStarted += 1;
+      totalViolations += s.violation_count || 0;
+    }
+
+    return {
+      total: filtered.length,
+      active,
+      warning,
+      locked,
+      completed,
+      notStarted,
+      totalViolations,
+    };
+  }, [filtered]);
+
+  const hasActiveFilter =
+    statusFilter !== 'ALL' ||
+    jurusanFilter !== 'ALL' ||
+    kelasFilter !== 'ALL' ||
+    examFilter !== 'ALL' ||
+    search.trim().length > 0;
+
+  const activeJurusanLabel =
+    jurusanFilter === 'ALL' ? 'Semua Jurusan' : selectedMajorOption?.label || jurusanFilter;
+  const activeKelasLabel = kelasFilter === 'ALL' ? 'Semua Kelas' : kelasFilter;
+  const activeExamLabel =
+    examFilter === 'ALL'
+      ? 'Semua Ujian'
+      : snapshot.exams.find((e) => e.id === examFilter)?.nama_ujian || examFilter;
+  const activeStatusLabel =
+    STATUS_FILTERS.find((f) => f.key === statusFilter)?.label || 'Semua';
+
+  function handleResetFilters() {
+    setStatusFilter('ALL');
+    setJurusanFilter('ALL');
+    setKelasFilter('ALL');
+    setExamFilter('ALL');
+    setSearch('');
+  }
+
+  function handleOpenPrintPreview() {
+    setPrintedAt(new Date());
+    setPreviewOpen(true);
+  }
+
+  function handleExecutePrint() {
+    setPrintedAt(new Date());
+    // Wait one animation frame so timestamp updates before native print dialog opens
+    requestAnimationFrame(() => {
+      window.print();
+    });
+  }
+
+  async function handleExportExcel() {
+    if (exportingExcel) return;
+    setExportingExcel(true);
+    try {
+      const now = new Date();
+      const dateStamp = now.toISOString().slice(0, 10);
+      const segments = ['Laporan-Monitoring-SMESA'];
+      if (jurusanFilter !== 'ALL') segments.push(sanitizeFileSegment(jurusanFilter));
+      if (kelasFilter !== 'ALL') segments.push(sanitizeFileSegment(kelasFilter));
+      segments.push(dateStamp);
+      const fileName = `${segments.filter(Boolean).join('-')}.xlsx`;
+
+      const monitoringRows = filtered.map((s, idx) => [
+        idx + 1,
+        s.student_nis,
+        s.student_nama,
+        s.student_kelas,
+        s.student_jurusan || '-',
+        s.exam_nama,
+        s.exam_mapel,
+        formatTime(s.started_at),
+        STATUS_LABELS[s.status],
+        s.violation_count,
+        s.unlocked_count,
+        s.last_activity || '-',
+        formatTime(s.last_activity_at),
+      ]);
+
+      const summaryRows: Array<Array<string | number>> = [
+        ['Sekolah', 'SMK Negeri 1 Jember — UJIAN LOCK SMESA'],
+        ['Waktu Ekspor', now.toLocaleString('id-ID')],
+        ['Petugas', `${currentUser.full_name} (${currentUser.role})`],
+        ['Filter Jurusan', activeJurusanLabel],
+        ['Filter Kelas', activeKelasLabel],
+        ['Filter Ujian', activeExamLabel],
+        ['Filter Status', activeStatusLabel],
+        ['Kata Kunci', search.trim() || '-'],
+        ['Ruang / Catatan', roomNote.trim() || '-'],
+        ['Total Peserta Ditampilkan', reportStats.total],
+        ['Peserta Aktif', reportStats.active],
+        ['Peserta Warning', reportStats.warning],
+        ['Peserta Terkunci', reportStats.locked],
+        ['Peserta Selesai', reportStats.completed],
+        ['Belum Mulai', reportStats.notStarted],
+        ['Total Pelanggaran', reportStats.totalViolations],
+      ];
+
+      await downloadExcelWorkbook(fileName, [
+        {
+          name: 'Monitoring Peserta',
+          headers: [
+            'No',
+            'NIS',
+            'Nama Siswa',
+            'Kelas',
+            'Jurusan',
+            'Nama Ujian',
+            'Mata Pelajaran',
+            'Waktu Mulai',
+            'Status',
+            'Pelanggaran',
+            'Jumlah Buka Kunci',
+            'Aktivitas Terakhir',
+            'Waktu Aktivitas',
+          ],
+          rows: monitoringRows,
+          widths: [6, 15, 28, 16, 26, 26, 22, 13, 14, 13, 17, 36, 15],
+        },
+        {
+          name: 'Ringkasan Laporan',
+          headers: ['Keterangan', 'Nilai'],
+          rows: summaryRows,
+          widths: [28, 46],
+        },
+      ]);
+
+      onNotify?.(
+        'success',
+        `Laporan Excel berhasil diunduh (${filtered.length} peserta sesuai filter).`
+      );
+    } catch (err) {
+      onNotify?.(
+        'danger',
+        err instanceof Error ? err.message : 'Gagal mengekspor laporan Excel.'
+      );
+    } finally {
+      setExportingExcel(false);
+    }
+  }
 
   return (
-    <div className="space-y-5">
-      <div>
-        <h1 className="text-2xl font-bold text-[#0B1F3A]">Monitoring Peserta Realtime</h1>
-        <p className="text-sm text-slate-600 mt-0.5">
-          Pembaruan status otomatis melalui WebSocket. Klik peserta untuk memeriksa log pelanggaran atau menerbitkan
-          token buka kunci.
-        </p>
-      </div>
+    <>
+      {/* Interactive Screen View (Hidden when Printing) */}
+      <div className="space-y-5 print:hidden">
+        {/* Header & Report Actions */}
+        <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
+          <div>
+            <h1 className="text-2xl font-bold text-[#0B1F3A]">Monitoring Peserta Realtime</h1>
+            <p className="text-sm text-slate-600 mt-0.5">
+              Pembaruan status otomatis melalui WebSocket. Filter berdasarkan jurusan, kelas, ujian, atau cetak
+              laporan monitoring resmi.
+            </p>
+          </div>
 
-      {/* Filters Toolbar */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg overflow-x-auto">
-          {STATUS_FILTERS.map((f) => (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
-              key={f.key}
               type="button"
-              onClick={() => setStatusFilter(f.key)}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                statusFilter === f.key
-                  ? 'bg-white text-[#0B1F3A] shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
+              onClick={handleExportExcel}
+              disabled={exportingExcel}
+              className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-white border border-slate-300 text-slate-800 hover:bg-slate-50 hover:border-slate-400 transition-colors inline-flex items-center gap-2 disabled:opacity-60"
             >
-              {f.label}
+              <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
+              {exportingExcel ? 'Menyiapkan Excel...' : 'Export Excel (.xlsx)'}
             </button>
-          ))}
-        </div>
 
-        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-          <select
-            value={examFilter}
-            onChange={(e) => setExamFilter(e.target.value)}
-            aria-label="Filter berdasarkan ujian"
-            className="px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-          >
-            <option value="ALL">Semua Ujian</option>
-            {snapshot.exams.map((ex) => (
-              <option key={ex.id} value={ex.id}>
-                {ex.nama_ujian}
-              </option>
-            ))}
-          </select>
-
-          <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Cari nama, NIS, atau kelas..."
-              className="pl-9 pr-3.5 py-2 text-xs bg-white border border-slate-300 rounded-lg w-full sm:w-64 focus:outline-none focus:ring-2 focus:ring-blue-600"
-            />
+            <button
+              type="button"
+              onClick={handleOpenPrintPreview}
+              className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#0B1F3A] hover:bg-[#13315C] text-white transition-colors inline-flex items-center gap-2 shadow-xs"
+            >
+              <Printer className="w-4 h-4" />
+              Cetak Laporan
+            </button>
           </div>
         </div>
-      </div>
 
-      {/* Full Monitoring Table */}
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-        {filtered.length === 0 ? (
-          <div className="p-12 text-center text-sm text-slate-500">
-            Tidak ada sesi peserta yang cocok dengan filter saat ini.
+        {/* Status Tabs + Filter Controls */}
+        <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            {/* Status Filter Segmented Bar */}
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto">
+              {STATUS_FILTERS.map((f) => (
+                <button
+                  key={f.key}
+                  type="button"
+                  onClick={() => setStatusFilter(f.key)}
+                  className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    statusFilter === f.key
+                      ? 'bg-white text-[#0B1F3A] shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Search Input */}
+            <div className="relative w-full lg:w-72">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Cari nama, NIS, kelas, jurusan..."
+                className="pl-9 pr-3.5 py-2 text-xs bg-white border border-slate-300 rounded-lg w-full focus:outline-none focus:ring-2 focus:ring-blue-600"
+              />
+            </div>
           </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
-                  <th className="py-3 px-4">Nama & NIS</th>
-                  <th className="py-3 px-4">Kelas</th>
-                  <th className="py-3 px-4">Waktu Mulai</th>
-                  <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-4 text-right">Pelanggaran</th>
-                  <th className="py-3 px-4">Aktivitas Terakhir</th>
-                  <th className="py-3 px-4 text-right">Waktu Aktivitas</th>
-                  <th className="py-3 px-4 text-right">Aksi</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 text-xs">
-                {filtered.map((s) => (
-                  <tr
-                    key={s.session_id}
-                    className={`hover:bg-slate-50 transition-colors ${
-                      s.status === 'LOCKED' ? 'bg-red-50/40' : ''
-                    }`}
-                  >
-                    <td className="py-3 px-4">
-                      <div className="font-semibold text-slate-900">{s.student_nama}</div>
-                      <div className="text-slate-500 font-mono mt-0.5">{s.student_nis}</div>
-                    </td>
-                    <td className="py-3 px-4">
-                      <div className="text-slate-800 font-medium">{s.student_kelas}</div>
-                      <div className="text-slate-500 truncate max-w-[180px]">{s.exam_mapel}</div>
-                    </td>
-                    <td className="py-3 px-4 font-mono tabular-nums text-slate-600 whitespace-nowrap">
-                      {formatTime(s.started_at)}
-                    </td>
-                    <td className="py-3 px-4">
-                      <SessionStatusText status={s.status} />
-                    </td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums font-bold">
-                      <span
-                        className={
-                          s.violation_count >= 3
-                            ? 'text-red-700'
-                            : s.violation_count > 0
-                            ? 'text-amber-700'
-                            : 'text-slate-600'
-                        }
-                      >
-                        {s.violation_count}/3
-                      </span>
-                    </td>
-                    <td className="py-3 px-4 text-slate-700 max-w-xs truncate">{s.last_activity}</td>
-                    <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-500 whitespace-nowrap">
-                      {formatTime(s.last_activity_at)}
-                    </td>
-                    <td className="py-3 px-4 text-right whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => onSelectSession(s.session_id)}
-                        className={`px-3 py-1.5 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
-                          s.status === 'LOCKED'
-                            ? 'bg-red-700 hover:bg-red-800 text-white'
-                            : 'bg-slate-100 hover:bg-slate-200 text-slate-800'
-                        }`}
-                      >
-                        {s.status === 'LOCKED' && <Unlock className="w-3.5 h-3.5" />}
-                        {s.status === 'LOCKED' ? 'Buka Kunci' : 'Detail'}
-                      </button>
-                    </td>
-                  </tr>
+
+          {/* Jurusan, Kelas, Ujian Dropdowns */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-2 border-t border-slate-100">
+            <div>
+              <label
+                htmlFor="monitoring-jurusan-filter"
+                className="block text-[11px] font-semibold text-slate-600 mb-1"
+              >
+                Filter Jurusan
+              </label>
+              <select
+                id="monitoring-jurusan-filter"
+                value={jurusanFilter}
+                onChange={(e) => setJurusanFilter(e.target.value)}
+                className="w-full px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+              >
+                <option value="ALL">Semua Jurusan ({majorOptions.length})</option>
+                {majorOptions.map((m) => (
+                  <option key={m.value} value={m.value}>
+                    {m.label}
+                  </option>
                 ))}
-              </tbody>
-            </table>
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor="monitoring-kelas-filter"
+                className="block text-[11px] font-semibold text-slate-600 mb-1"
+              >
+                Filter Kelas
+              </label>
+              <select
+                id="monitoring-kelas-filter"
+                value={kelasFilter}
+                onChange={(e) => setKelasFilter(e.target.value)}
+                className="w-full px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+              >
+                <option value="ALL">Semua Kelas ({kelasOptions.length})</option>
+                {kelasOptions.map((kls) => (
+                  <option key={kls} value={kls}>
+                    {kls}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label
+                htmlFor="monitoring-exam-filter"
+                className="block text-[11px] font-semibold text-slate-600 mb-1"
+              >
+                Filter Ujian
+              </label>
+              <select
+                id="monitoring-exam-filter"
+                value={examFilter}
+                onChange={(e) => setExamFilter(e.target.value)}
+                className="w-full px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+              >
+                <option value="ALL">Semua Ujian ({snapshot.exams.length})</option>
+                {snapshot.exams.map((ex) => (
+                  <option key={ex.id} value={ex.id}>
+                    {ex.nama_ujian}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="flex items-end">
+              <button
+                type="button"
+                onClick={handleResetFilters}
+                disabled={!hasActiveFilter}
+                className="w-full px-3 py-2 text-xs font-semibold rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 transition-colors inline-flex items-center justify-center gap-1.5 disabled:opacity-45 disabled:cursor-not-allowed"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reset Semua Filter
+              </button>
+            </div>
           </div>
-        )}
+
+          {/* Live Filtered Summary Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 text-xs">
+            <div className="flex items-center gap-2 text-slate-600">
+              <Filter className="w-3.5 h-3.5 text-[#1D4ED8]" />
+              <span>
+                Menampilkan{' '}
+                <strong className="font-mono tabular-nums text-[#0B1F3A]">{filtered.length}</strong> dari{' '}
+                <strong className="font-mono tabular-nums text-slate-800">
+                  {snapshot.sessions.length}
+                </strong>{' '}
+                peserta
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-medium">
+              <span className="text-emerald-700">
+                Aktif: <strong className="font-mono tabular-nums">{reportStats.active}</strong>
+              </span>
+              <span className="text-amber-700">
+                Warning: <strong className="font-mono tabular-nums">{reportStats.warning}</strong>
+              </span>
+              <span className="text-red-700">
+                Terkunci: <strong className="font-mono tabular-nums">{reportStats.locked}</strong>
+              </span>
+              <span className="text-blue-700">
+                Selesai: <strong className="font-mono tabular-nums">{reportStats.completed}</strong>
+              </span>
+              <span className="text-slate-700">
+                Pelanggaran:{' '}
+                <strong className="font-mono tabular-nums">{reportStats.totalViolations}</strong>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Full Monitoring Table */}
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          {filtered.length === 0 ? (
+            <div className="p-12 text-center space-y-2">
+              <div className="text-sm font-medium text-slate-600">
+                Tidak ada sesi peserta yang cocok dengan filter saat ini.
+              </div>
+              {hasActiveFilter && (
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="text-xs font-semibold text-[#1D4ED8] hover:underline"
+                >
+                  Tampilkan semua peserta
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                    <th className="py-3 px-4">Nama & NIS</th>
+                    <th className="py-3 px-4">Kelas & Jurusan</th>
+                    <th className="py-3 px-4">Ujian / Mapel</th>
+                    <th className="py-3 px-4">Waktu Mulai</th>
+                    <th className="py-3 px-4">Status</th>
+                    <th className="py-3 px-4 text-right">Pelanggaran</th>
+                    <th className="py-3 px-4">Aktivitas Terakhir</th>
+                    <th className="py-3 px-4 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs">
+                  {filtered.map((s) => (
+                    <tr
+                      key={s.session_id}
+                      className={`hover:bg-slate-50 transition-colors ${
+                        s.status === 'LOCKED' ? 'bg-red-50/40' : ''
+                      }`}
+                    >
+                      <td className="py-3 px-4">
+                        <div className="font-semibold text-slate-900">{s.student_nama}</div>
+                        <div className="text-slate-500 font-mono mt-0.5">{s.student_nis}</div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="text-slate-900 font-semibold whitespace-nowrap">
+                          {s.student_kelas}
+                        </div>
+                        <div className="text-slate-500 truncate max-w-[200px]">
+                          {s.student_jurusan || '—'}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4">
+                        <div className="text-slate-800 font-medium truncate max-w-[190px]">
+                          {s.exam_mapel}
+                        </div>
+                        <div className="text-slate-500 truncate max-w-[190px]">{s.exam_nama}</div>
+                      </td>
+                      <td className="py-3 px-4 font-mono tabular-nums text-slate-600 whitespace-nowrap">
+                        {formatTime(s.started_at)}
+                      </td>
+                      <td className="py-3 px-4">
+                        <SessionStatusText status={s.status} />
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono tabular-nums font-bold">
+                        <span
+                          className={
+                            s.violation_count >= 3
+                              ? 'text-red-700'
+                              : s.violation_count > 0
+                              ? 'text-amber-700'
+                              : 'text-slate-600'
+                          }
+                        >
+                          {s.violation_count}/3
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 max-w-xs">
+                        <div className="text-slate-700 truncate">{s.last_activity}</div>
+                        <div className="text-[11px] font-mono tabular-nums text-slate-400 mt-0.5">
+                          {formatTime(s.last_activity_at)}
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => onSelectSession(s.session_id)}
+                          className={`px-3 py-1.5 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                            s.status === 'LOCKED'
+                              ? 'bg-red-700 hover:bg-red-800 text-white'
+                              : 'bg-slate-100 hover:bg-slate-200 text-slate-800'
+                          }`}
+                        >
+                          {s.status === 'LOCKED' && <Unlock className="w-3.5 h-3.5" />}
+                          {s.status === 'LOCKED' ? 'Buka Kunci' : 'Detail'}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       </div>
-    </div>
+
+      {/* Print Preview Modal (Hidden when Printing so only the clean print sheet prints) */}
+      {previewOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/65 flex items-center justify-center p-3 sm:p-6 print:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="print-preview-title"
+        >
+          <div className="bg-slate-100 rounded-xl shadow-2xl w-full max-w-6xl max-h-[92vh] flex flex-col overflow-hidden">
+            {/* Modal Top Bar */}
+            <div className="bg-[#0B1F3A] text-white px-5 py-3.5 flex items-center justify-between gap-4 shrink-0">
+              <div>
+                <h2 id="print-preview-title" className="text-sm font-bold">
+                  Pratinjau & Cetak Laporan Monitoring Peserta
+                </h2>
+                <p className="text-[11px] text-blue-200 mt-0.5">
+                  Format resmi A4 Landscape sesuai filter aktif ({filtered.length} peserta). Gunakan
+                  &ldquo;Simpan sebagai PDF&rdquo; pada dialog cetak bila ingin menyimpan berkas PDF.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewOpen(false)}
+                className="p-1.5 rounded-lg text-blue-200 hover:text-white hover:bg-white/10"
+                aria-label="Tutup pratinjau cetak"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Optional Report Metadata Inputs */}
+            <div className="bg-white border-b border-slate-200 px-5 py-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 items-end shrink-0">
+              <div>
+                <label
+                  htmlFor="report-room-note"
+                  className="block text-[11px] font-semibold text-slate-600 mb-1"
+                >
+                  Ruang Ujian / Keterangan (Opsional)
+                </label>
+                <input
+                  id="report-room-note"
+                  type="text"
+                  value={roomNote}
+                  onChange={(e) => setRoomNote(e.target.value)}
+                  placeholder="Contoh: Lab Komputer 1 — Sesi 1"
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="report-committee-head"
+                  className="block text-[11px] font-semibold text-slate-600 mb-1"
+                >
+                  Nama Ketua Panitia (Opsional)
+                </label>
+                <input
+                  id="report-committee-head"
+                  type="text"
+                  value={headOfCommittee}
+                  onChange={(e) => setHeadOfCommittee(e.target.value)}
+                  placeholder="Kosongkan untuk garis tanda tangan manual"
+                  className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={handleExportExcel}
+                  disabled={exportingExcel}
+                  className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-white border border-slate-300 text-slate-800 hover:bg-slate-50 inline-flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
+                  Excel (.xlsx)
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExecutePrint}
+                  className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#1D4ED8] hover:bg-blue-800 text-white inline-flex items-center gap-1.5 shadow-xs"
+                >
+                  <Printer className="w-4 h-4" />
+                  Cetak / Simpan PDF
+                </button>
+              </div>
+            </div>
+
+            {/* Scrollable Printable Sheet Preview */}
+            <div className="flex-1 overflow-auto p-4 sm:p-6">
+              <div className="bg-white border border-slate-300 shadow-sm rounded-lg p-6 sm:p-8 min-w-[760px]">
+                <MonitoringReportDocument
+                  rows={filtered}
+                  stats={reportStats}
+                  jurusanLabel={activeJurusanLabel}
+                  kelasLabel={activeKelasLabel}
+                  examLabel={activeExamLabel}
+                  statusLabel={activeStatusLabel}
+                  searchQuery={search}
+                  roomNote={roomNote}
+                  headOfCommittee={headOfCommittee}
+                  printedAt={printedAt}
+                  currentUser={currentUser}
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Dedicated Print-Only Official Document (Used by window.print() and Ctrl+P) */}
+      <div className="hidden print:block">
+        <MonitoringReportDocument
+          rows={filtered}
+          stats={reportStats}
+          jurusanLabel={activeJurusanLabel}
+          kelasLabel={activeKelasLabel}
+          examLabel={activeExamLabel}
+          statusLabel={activeStatusLabel}
+          searchQuery={search}
+          roomNote={roomNote}
+          headOfCommittee={headOfCommittee}
+          printedAt={printedAt}
+          currentUser={currentUser}
+        />
+      </div>
+    </>
   );
 }

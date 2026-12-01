@@ -30,6 +30,10 @@ const VALID_VIOLATION_TYPES: ReadonlySet<ViolationType> = new Set([
   'page_visibility_hidden',
   'attempt_leave_page',
   'session_reconnect',
+  'screenshot_attempt',
+  'split_screen_resize',
+  'copy_paste_attempt',
+  'devtools_attempt',
 ]);
 
 function extractBearer(req: Request): BearerPayload | null {
@@ -143,6 +147,24 @@ async function createAppServer() {
               })
             );
           } else if (decoded.role === 'SISWA' && decoded.session_id) {
+            // Enforce single-device / single-tab active exam connection
+            for (const existing of clients) {
+              if (
+                existing.role === 'SISWA' &&
+                existing.sessionId === decoded.session_id &&
+                existing.ws !== ws &&
+                existing.ws.readyState === WebSocket.OPEN
+              ) {
+                existing.ws.send(
+                  JSON.stringify({
+                    type: 'student:session_replaced',
+                    message:
+                      'Sesi ujian Anda dibuka pada tab atau perangkat lain. Layar ini ditutup otomatis untuk mencegah kecurangan.',
+                  })
+                );
+                existing.ws.close(4001, 'Session replaced');
+              }
+            }
             registered = { ws, role: 'SISWA', sessionId: decoded.session_id };
             clients.add(registered);
             const session = store.getState().exam_sessions.find((s) => s.session_id === decoded.session_id);
@@ -281,11 +303,27 @@ async function createAppServer() {
     res.json({ exams: activeExams, server_time: new Date().toISOString() });
   });
 
+  function tokenMatchesExam(
+    token: { scope_type?: string; exam_id: string | null; target_subject?: string | null },
+    exam: { id: string; mata_pelajaran: string }
+  ): boolean {
+    const scope = token.scope_type || 'EXAM';
+    if (scope === 'ALL_EXAMS') return true;
+    if (scope === 'SUBJECT') {
+      return (
+        exam.mata_pelajaran.trim().toLowerCase() ===
+        String(token.target_subject || '').trim().toLowerCase()
+      );
+    }
+    return token.exam_id === exam.id;
+  }
+
   app.post('/api/student/validate-token', (req, res) => {
     store.refreshExpiredTokens();
-    const { nis, token_code } = req.body ?? {};
+    const { nis, token_code, exam_id: requestedExamId } = req.body ?? {};
     const cleanNis = String(nis ?? '').trim();
     const cleanCode = String(token_code ?? '').trim().toUpperCase();
+    const cleanRequestedExamId = String(requestedExamId ?? '').trim();
 
     if (!cleanNis || !cleanCode) {
       return res.status(400).json({ error: 'NIS dan Token Ujian wajib diisi.' });
@@ -321,7 +359,71 @@ async function createAppServer() {
       return res.status(403).json({ error: 'Token sudah dipakai oleh siswa lain. Satu token hanya untuk satu peserta.' });
     }
 
-    const exam = state.exams.find((e) => e.id === token.exam_id);
+    const scope = token.scope_type || 'EXAM';
+    let exam = scope === 'EXAM' && token.exam_id
+      ? state.exams.find((e) => e.id === token.exam_id)
+      : undefined;
+
+    if (scope !== 'EXAM') {
+      // If unlock token, prioritize an existing LOCKED session of this student within the token's scope
+      if (token.is_unlock_token) {
+        const lockedSessions = state.exam_sessions.filter((s) => {
+          if (s.student_id !== student.id || s.status !== 'LOCKED') return false;
+          const ex = state.exams.find((e) => e.id === s.exam_id);
+          return Boolean(ex && tokenMatchesExam(token, ex));
+        });
+        if (cleanRequestedExamId) {
+          const matchedLocked = lockedSessions.find((s) => s.exam_id === cleanRequestedExamId);
+          if (matchedLocked) {
+            exam = state.exams.find((e) => e.id === matchedLocked.exam_id);
+          }
+        } else if (lockedSessions.length === 1) {
+          exam = state.exams.find((e) => e.id === lockedSessions[0].exam_id);
+        }
+      }
+
+      if (!exam) {
+        const matchingActiveExams = state.exams.filter(
+          (e) => e.status === 'AKTIF' && tokenMatchesExam(token, e)
+        );
+        if (matchingActiveExams.length === 0) {
+          return res.status(403).json({
+            error:
+              scope === 'SUBJECT'
+                ? `Belum ada ujian berstatus AKTIF untuk mata pelajaran "${token.target_subject}".`
+                : 'Belum ada jadwal ujian berstatus AKTIF saat ini.',
+          });
+        }
+        if (cleanRequestedExamId) {
+          exam = matchingActiveExams.find((e) => e.id === cleanRequestedExamId);
+          if (!exam) {
+            return res.status(403).json({
+              error:
+                scope === 'SUBJECT'
+                  ? `Token ini khusus untuk mata pelajaran "${token.target_subject}" dan tidak cocok dengan ujian yang dipilih.`
+                  : 'Ujian yang dipilih belum berstatus AKTIF.',
+            });
+          }
+        } else if (matchingActiveExams.length === 1) {
+          exam = matchingActiveExams[0];
+        } else {
+          // Try matching by student's exact class first
+          const classMatches = matchingActiveExams.filter(
+            (e) =>
+              e.kelas.trim().toLowerCase() === student.kelas.trim().toLowerCase() ||
+              e.kelas.trim().toUpperCase() === 'SEMUA'
+          );
+          if (classMatches.length === 1) {
+            exam = classMatches[0];
+          } else {
+            return res.status(400).json({
+              error: 'Terdapat beberapa ujian aktif. Silakan pilih Ujian / Mata Pelajaran pada daftar terlebih dahulu.',
+            });
+          }
+        }
+      }
+    }
+
     if (!exam) {
       return res.status(404).json({ error: 'Data ujian untuk token ini tidak ditemukan.' });
     }
@@ -536,8 +638,32 @@ async function createAppServer() {
       store.save(false);
       return res.status(403).json({ error: 'Masa berlaku token baru telah habis.' });
     }
-    if (!token.is_unlock_token || token.student_id !== session.student_id || token.exam_id !== session.exam_id) {
-      return res.status(403).json({ error: 'Token ini bukan token buka kunci yang diterbitkan khusus untuk akun Anda.' });
+    const exam = state.exams.find((e) => e.id === session.exam_id);
+    if (!exam) return res.status(404).json({ error: 'Data ujian untuk sesi ini tidak ditemukan.' });
+
+    if (!token.is_unlock_token) {
+      return res.status(403).json({
+        error: 'Token ini adalah token masuk ujian biasa, bukan Token Buka Kunci untuk siswa terkunci.',
+      });
+    }
+    if (token.student_id && token.student_id !== session.student_id) {
+      return res.status(403).json({
+        error: 'Token buka kunci ini diterbitkan khusus untuk peserta lain.',
+      });
+    }
+    if (token.used_by_student_id && token.used_by_student_id !== session.student_id) {
+      return res.status(403).json({
+        error: 'Token buka kunci ini sudah digunakan oleh peserta lain.',
+      });
+    }
+    if (!tokenMatchesExam(token, exam)) {
+      const scopeDesc =
+        token.scope_type === 'SUBJECT'
+          ? `mata pelajaran "${token.target_subject}"`
+          : 'ujian lain';
+      return res.status(403).json({
+        error: `Token buka kunci ini hanya berlaku untuk ${scopeDesc} dan tidak cocok dengan ujian Anda.`,
+      });
     }
 
     const nowIso = new Date().toISOString();
@@ -546,6 +672,9 @@ async function createAppServer() {
 
     session.status = 'ACTIVE';
     session.violation_count = 0;
+    if (!token.student_id) {
+      session.unlocked_count += 1;
+    }
     session.current_token_id = token.id;
     session.last_activity = `Sesi dibuka kembali menggunakan token baru (${token.code})`;
     session.last_activity_at = nowIso;
@@ -649,6 +778,44 @@ async function createAppServer() {
     res.json({ session, student, exam, violations, activities, tokens });
   });
 
+  app.post('/api/sessions/:sessionId/force-lock', requireStaff(['ADMIN', 'PENGAWAS']), (req: AuthRequest, res) => {
+    const state = store.getState();
+    const existing = state.exam_sessions.find((s) => s.session_id === req.params.sessionId);
+    if (!existing) return res.status(404).json({ error: 'Sesi peserta tidak ditemukan.' });
+
+    const student = state.students.find((s) => s.id === existing.student_id);
+    if (
+      req.staff?.role === 'PENGAWAS' &&
+      req.staff.assigned_classes.length > 0 &&
+      student &&
+      !req.staff.assigned_classes.includes(student.kelas)
+    ) {
+      return res.status(403).json({ error: 'Anda tidak berwenang mengunci peserta di luar kelas pengawasan.' });
+    }
+
+    try {
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+      const result = store.forceLockSession(existing.session_id, req.staff!, reason);
+
+      notifyStudentSession(existing.session_id, {
+        type: 'student:force_locked',
+        session: result.session,
+        message:
+          reason?.trim() ||
+          `Sesi ujian Anda dikunci langsung oleh ${req.staff!.full_name}. Silakan hubungi pengawas untuk mendapatkan TOKEN BARU.`,
+      });
+
+      broadcastDashboardUpdate('session:force_locked', {
+        severity: 'warning',
+        message: `${req.staff!.full_name} mengunci paksa sesi ${result.studentName}.`,
+      });
+
+      res.json({ session: result.session });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal mengunci sesi peserta.' });
+    }
+  });
+
   app.post('/api/sessions/:sessionId/unlock', requireStaff(['ADMIN', 'PENGAWAS']), (req: AuthRequest, res) => {
     const state = store.getState();
     const session = state.exam_sessions.find((s) => s.session_id === req.params.sessionId);
@@ -688,7 +855,9 @@ async function createAppServer() {
     const newToken = {
       id: `tok-${crypto.randomUUID().slice(0, 8)}`,
       code,
+      scope_type: 'EXAM' as const,
       exam_id: session.exam_id,
+      target_subject: null,
       student_id: student.id, // STRICTLY bound to this student only
       used_by_student_id: null,
       status: 'ACTIVE' as const,
@@ -735,10 +904,38 @@ async function createAppServer() {
   });
 
   app.post('/api/tokens/generate', requireStaff(['ADMIN', 'PENGAWAS']), (req: AuthRequest, res) => {
-    const { exam_id, student_id, expiry_minutes, count } = req.body ?? {};
+    const {
+      scope_type: rawScopeType,
+      exam_id,
+      target_subject,
+      is_unlock_token,
+      student_id,
+      expiry_minutes,
+      count,
+    } = req.body ?? {};
     const state = store.getState();
-    const exam = state.exams.find((e) => e.id === exam_id);
-    if (!exam) return res.status(404).json({ error: 'Ujian tidak ditemukan.' });
+
+    const scopeType: 'EXAM' | 'SUBJECT' | 'ALL_EXAMS' =
+      rawScopeType === 'ALL_EXAMS' || rawScopeType === 'SUBJECT' ? rawScopeType : 'EXAM';
+    const isUnlock = Boolean(is_unlock_token);
+
+    let resolvedExamId: string | null = null;
+    let resolvedSubject: string | null = null;
+    let scopeSummary = 'Semua Jenis Ujian';
+
+    if (scopeType === 'EXAM') {
+      const exam = state.exams.find((e) => e.id === exam_id);
+      if (!exam) return res.status(404).json({ error: 'Ujian tidak ditemukan.' });
+      resolvedExamId = exam.id;
+      scopeSummary = exam.nama_ujian;
+    } else if (scopeType === 'SUBJECT') {
+      const cleanSubject = String(target_subject ?? '').trim();
+      if (!cleanSubject) {
+        return res.status(400).json({ error: 'Mata pelajaran wajib dipilih untuk token berdasarkan mapel.' });
+      }
+      resolvedSubject = cleanSubject;
+      scopeSummary = `Mapel ${cleanSubject}`;
+    }
 
     const qty = Math.min(50, Math.max(1, Number(count) || 1));
     const expiryMin = Math.min(480, Math.max(5, Number(expiry_minutes) || 120));
@@ -752,20 +949,30 @@ async function createAppServer() {
       targetStudentId = stu.id;
     }
 
+    const prefix = isUnlock
+      ? 'UNLK'
+      : scopeType === 'ALL_EXAMS'
+      ? 'ALL'
+      : scopeType === 'SUBJECT'
+      ? 'MPL'
+      : 'SMS';
+
     const created = [];
     for (let i = 0; i < (targetStudentId ? 1 : qty); i++) {
-      let code = generateUniqueTokenCode('SMS');
+      let code = generateUniqueTokenCode(prefix);
       while (state.tokens.some((t) => t.code === code)) {
-        code = generateUniqueTokenCode('SMS');
+        code = generateUniqueTokenCode(prefix);
       }
       const record = {
         id: `tok-${crypto.randomUUID().slice(0, 8)}`,
         code,
-        exam_id: exam.id,
+        scope_type: scopeType,
+        exam_id: resolvedExamId,
+        target_subject: resolvedSubject,
         student_id: targetStudentId,
         used_by_student_id: null,
         status: 'ACTIVE' as const,
-        is_unlock_token: false,
+        is_unlock_token: isUnlock,
         expires_at: expiresIso,
         issued_by: req.staff!.full_name,
         issued_by_role: req.staff!.role,
@@ -776,20 +983,34 @@ async function createAppServer() {
       created.push(record);
     }
 
+    const kindLabel = isUnlock ? 'token buka kunci' : 'token ujian';
     store.addAudit(
-      'generate_token',
+      isUnlock ? 'token_baru' : 'generate_token',
       req.staff!.full_name,
       req.staff!.role,
-      exam.id,
-      `Membuat ${created.length} token ujian untuk ${exam.nama_ujian} (berlaku ${expiryMin} menit)`
+      resolvedExamId,
+      `Membuat ${created.length} ${kindLabel} (${scopeSummary}, berlaku ${expiryMin} menit)`
     );
     store.addActivity(
       req.staff!.full_name,
       req.staff!.role,
-      `Menerbitkan ${created.length} token untuk ${exam.nama_ujian}`,
-      { exam_id: exam.id }
+      `Menerbitkan ${created.length} ${kindLabel} — ${scopeSummary}`,
+      { exam_id: resolvedExamId, student_id: targetStudentId }
     );
     store.save();
+
+    // If unlock token targets a specific locked student, notify their live screen
+    if (isUnlock && targetStudentId) {
+      const lockedSess = state.exam_sessions.find(
+        (s) => s.student_id === targetStudentId && s.status === 'LOCKED'
+      );
+      if (lockedSess) {
+        notifyStudentSession(lockedSess.session_id, {
+          type: 'student:unlock_ready',
+          message: 'Pengawas telah menerbitkan TOKEN BARU untuk Anda. Silakan masukkan token dari pengawas.',
+        });
+      }
+    }
 
     broadcastDashboardUpdate('token:generated');
     res.json({ tokens: created });

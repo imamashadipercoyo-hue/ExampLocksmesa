@@ -19,7 +19,11 @@ export type ViolationType =
   | 'fullscreen_exit'
   | 'page_visibility_hidden'
   | 'attempt_leave_page'
-  | 'session_reconnect';
+  | 'session_reconnect'
+  | 'screenshot_attempt'
+  | 'split_screen_resize'
+  | 'copy_paste_attempt'
+  | 'devtools_attempt';
 
 export type AuditAction =
   | 'login'
@@ -32,8 +36,13 @@ export type AuditAction =
   | 'window_blur'
   | 'attempt_leave_page'
   | 'session_reconnect'
+  | 'screenshot_attempt'
+  | 'split_screen_resize'
+  | 'copy_paste_attempt'
+  | 'devtools_attempt'
   | 'warning'
   | 'lock'
+  | 'force_lock'
   | 'generate_token'
   | 'revoke_token'
   | 'unlock'
@@ -82,11 +91,15 @@ export interface Exam {
   updated_at: string;
 }
 
+export type TokenScopeType = 'EXAM' | 'SUBJECT' | 'ALL_EXAMS';
+
 export interface TokenRecord {
   id: string;
   code: string;
-  exam_id: string;
-  student_id: string | null; // null = general exam token (binds on first use), non-null = personal unlock token
+  scope_type?: TokenScopeType; // defaults to 'EXAM' for legacy tokens
+  exam_id: string | null; // null when scope_type is 'ALL_EXAMS' or 'SUBJECT'
+  target_subject?: string | null; // populated when scope_type === 'SUBJECT'
+  student_id: string | null; // null = binds on first use, non-null = personal token
   used_by_student_id: string | null;
   status: TokenStatus;
   is_unlock_token: boolean;
@@ -197,6 +210,7 @@ export interface EnrichedViolation extends Violation {
 
 export interface EnrichedToken extends TokenRecord {
   exam_nama: string;
+  scope_label: string;
   assigned_student_nama: string | null;
   assigned_student_nis: string | null;
   used_by_student_nama: string | null;

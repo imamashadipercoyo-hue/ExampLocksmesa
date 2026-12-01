@@ -727,15 +727,33 @@ class SmesaStore {
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
     const allowedExamIds = new Set(exams.map((e) => e.id));
+    const allowedSubjects = new Set(exams.map((e) => e.mata_pelajaran.trim().toLowerCase()));
     const tokens: EnrichedToken[] = this.db.tokens
-      .filter((t) => (!filterByClass ? true : allowedExamIds.has(t.exam_id)))
+      .filter((t) => {
+        if (!filterByClass) return true;
+        const scope = t.scope_type || 'EXAM';
+        if (scope === 'ALL_EXAMS') return true;
+        if (scope === 'SUBJECT') {
+          return allowedSubjects.has((t.target_subject || '').trim().toLowerCase());
+        }
+        return t.exam_id ? allowedExamIds.has(t.exam_id) : false;
+      })
       .map((t) => {
-        const exm = examMap.get(t.exam_id);
+        const scope = t.scope_type || 'EXAM';
+        const exm = t.exam_id ? examMap.get(t.exam_id) : null;
         const assignedStu = t.student_id ? studentMap.get(t.student_id) : null;
         const usedStu = t.used_by_student_id ? studentMap.get(t.used_by_student_id) : null;
+        const scopeLabel =
+          scope === 'ALL_EXAMS'
+            ? 'Semua Jenis Ujian'
+            : scope === 'SUBJECT'
+            ? `Mapel: ${t.target_subject || '-'}`
+            : exm?.nama_ujian || '-';
         return {
           ...t,
-          exam_nama: exm?.nama_ujian || '-',
+          scope_type: scope,
+          exam_nama: scopeLabel,
+          scope_label: scopeLabel,
           assigned_student_nama: assignedStu?.nama || null,
           assigned_student_nis: assignedStu?.nis || null,
           used_by_student_nama: usedStu?.nama || null,
@@ -830,12 +848,35 @@ class SmesaStore {
       resultingStatus = 'WARNING';
       warningLevel = 1;
       modalTitle = 'PERINGATAN 1';
-      modalMessage = 'Anda terdeteksi meninggalkan halaman ujian.\nAktivitas telah dicatat.';
+      if (eventType === 'screenshot_attempt') {
+        modalMessage =
+          'Percobaan tangkapan layar (screenshot) atau pencetakan soal dilarang keras!\nLayar soal dilindungi dan aktivitas telah dicatat.';
+      } else if (eventType === 'split_screen_resize') {
+        modalMessage =
+          'Split-screen atau jendela mengambang dilarang saat ujian!\nGunakan layar penuh satu aplikasi saja.';
+      } else if (eventType === 'copy_paste_attempt') {
+        modalMessage =
+          'Menyalin, menempel, atau membuka menu konteks dilarang selama ujian.\nAktivitas telah dicatat.';
+      } else if (eventType === 'devtools_attempt') {
+        modalMessage =
+          'Akses alat pengembang (Inspect/DevTools) atau tab ujian ganda dilarang!\nAktivitas telah dicatat.';
+      } else {
+        modalMessage = 'Anda terdeteksi meninggalkan halaman ujian.\nAktivitas telah dicatat.';
+      }
     } else if (nextCount === 2) {
       resultingStatus = 'WARNING';
       warningLevel = 2;
-      modalTitle = 'PERINGATAN 2';
-      modalMessage = 'Aktivitas ujian Anda terdeteksi tidak normal.';
+      modalTitle = 'PERINGATAN 2 (TERAKHIR)';
+      if (eventType === 'screenshot_attempt') {
+        modalMessage =
+          'Percobaan screenshot/rekam layar terdeteksi lagi!\nSatu pelanggaran lagi akan MENGUNCI ujian Anda secara otomatis.';
+      } else if (eventType === 'split_screen_resize') {
+        modalMessage =
+          'Mode split-screen/ubah ukuran layar terdeteksi!\nSatu pelanggaran lagi akan MENGUNCI ujian Anda secara otomatis.';
+      } else {
+        modalMessage =
+          'Aktivitas ujian Anda terdeteksi tidak normal.\nSatu pelanggaran lagi akan MENGUNCI ujian Anda secara otomatis.';
+      }
     } else {
       resultingStatus = 'LOCKED';
       warningLevel = 3;
@@ -894,6 +935,14 @@ class SmesaStore {
         ? 'window_blur'
         : eventType === 'attempt_leave_page'
         ? 'attempt_leave_page'
+        : eventType === 'screenshot_attempt'
+        ? 'screenshot_attempt'
+        : eventType === 'split_screen_resize'
+        ? 'split_screen_resize'
+        : eventType === 'copy_paste_attempt'
+        ? 'copy_paste_attempt'
+        : eventType === 'devtools_attempt'
+        ? 'devtools_attempt'
         : 'session_reconnect';
 
     this.addAudit(auditAction, studentName, 'SISWA', session.session_id, `${eventType}: ${detail}`, {
@@ -922,6 +971,61 @@ class SmesaStore {
       modal_message: modalMessage,
       locked,
     };
+  }
+
+  public forceLockSession(
+    sessionId: string,
+    staff: StaffUser,
+    reason?: string
+  ): { session: ExamSession; studentName: string } {
+    const session = this.db.exam_sessions.find((s) => s.session_id === sessionId);
+    if (!session) {
+      throw new Error('Sesi ujian tidak ditemukan.');
+    }
+    if (session.status === 'COMPLETED') {
+      throw new Error('Sesi ujian ini sudah selesai dan tidak perlu dikunci.');
+    }
+
+    const student = this.db.students.find((s) => s.id === session.student_id);
+    const studentName = student?.nama || 'Peserta';
+    const nowIso = new Date().toISOString();
+    const cleanReason =
+      typeof reason === 'string' && reason.trim()
+        ? reason.trim().slice(0, 200)
+        : `Dikunci langsung oleh ${staff.full_name} (${staff.role})`;
+
+    session.status = 'LOCKED';
+    session.is_fullscreen = false;
+    session.violation_count = Math.max(session.violation_count, 3);
+    session.last_activity = `Sesi dikunci langsung oleh ${staff.full_name}: ${cleanReason}`;
+    session.last_activity_at = nowIso;
+
+    if (session.current_token_id) {
+      const activeTok = this.db.tokens.find((t) => t.id === session.current_token_id);
+      if (activeTok && activeTok.status !== 'INVALID') {
+        activeTok.status = 'INVALID';
+        activeTok.invalidated_at = nowIso;
+      }
+    }
+
+    this.addActivity(staff.full_name, staff.role, `Mengunci paksa sesi ${studentName}: ${cleanReason}`, {
+      session_id: session.session_id,
+      exam_id: session.exam_id,
+      student_id: session.student_id,
+    });
+
+    this.addAudit(
+      'force_lock',
+      staff.full_name,
+      staff.role,
+      session.session_id,
+      `Kunci paksa sesi ${studentName} (${student?.nis || '-'}): ${cleanReason}`,
+      { violation_count: session.violation_count }
+    );
+
+    this.save();
+
+    return { session: { ...session }, studentName };
   }
 }
 

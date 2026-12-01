@@ -1,7 +1,17 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import { Check, Copy, KeyRound, Plus, RefreshCw, XCircle } from 'lucide-react';
+import {
+  BookOpen,
+  Check,
+  Copy,
+  Globe,
+  KeyRound,
+  LockOpen,
+  Plus,
+  RefreshCw,
+  XCircle,
+} from 'lucide-react';
 import { ApiError, apiRequest, formatDateTime } from '../lib/api';
-import type { DashboardSnapshot, TokenStatus } from '../types';
+import type { DashboardSnapshot, TokenScopeType, TokenStatus } from '../types';
 import { TokenStatusText } from './StatusIndicator';
 
 interface TokensViewProps {
@@ -11,39 +21,91 @@ interface TokensViewProps {
 }
 
 export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
+  const subjects = useMemo(() => {
+    const set = new Set<string>();
+    for (const ex of snapshot.exams) {
+      if (ex.mata_pelajaran.trim()) set.add(ex.mata_pelajaran.trim());
+    }
+    return Array.from(set).sort();
+  }, [snapshot.exams]);
+
+  const lockedStudentIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of snapshot.sessions) {
+      if (s.status === 'LOCKED') set.add(s.student_id);
+    }
+    return set;
+  }, [snapshot.sessions]);
+
+  const sortedStudents = useMemo(() => {
+    const active = snapshot.students.filter((s) => s.status === 'AKTIF');
+    return [...active].sort((a, b) => {
+      const aLocked = lockedStudentIds.has(a.id) ? 0 : 1;
+      const bLocked = lockedStudentIds.has(b.id) ? 0 : 1;
+      if (aLocked !== bLocked) return aLocked - bLocked;
+      return a.nama.localeCompare(b.nama);
+    });
+  }, [snapshot.students, lockedStudentIds]);
+
+  const [isUnlockToken, setIsUnlockToken] = useState(false);
+  const [scopeType, setScopeType] = useState<TokenScopeType>('ALL_EXAMS');
   const [examId, setExamId] = useState(snapshot.exams[0]?.id || '');
+  const [targetSubject, setTargetSubject] = useState('');
   const [studentId, setStudentId] = useState('');
   const [expiryMinutes, setExpiryMinutes] = useState(120);
   const [count, setCount] = useState(1);
   const [generating, setGenerating] = useState(false);
 
   const [statusFilter, setStatusFilter] = useState<'ALL' | TokenStatus>('ALL');
+  const [kindFilter, setKindFilter] = useState<'ALL' | 'EXAM' | 'UNLOCK'>('ALL');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const filteredTokens = useMemo(() => {
-    return snapshot.tokens.filter((t) => (statusFilter === 'ALL' ? true : t.status === statusFilter));
-  }, [snapshot.tokens, statusFilter]);
+    return snapshot.tokens.filter((t) => {
+      if (statusFilter !== 'ALL' && t.status !== statusFilter) return false;
+      if (kindFilter === 'UNLOCK' && !t.is_unlock_token) return false;
+      if (kindFilter === 'EXAM' && t.is_unlock_token) return false;
+      return true;
+    });
+  }, [snapshot.tokens, statusFilter, kindFilter]);
 
   async function handleGenerate(e: FormEvent) {
     e.preventDefault();
-    const targetExam = examId || snapshot.exams[0]?.id;
-    if (!targetExam) {
-      onNotify('warning', 'Buat jadwal ujian terlebih dahulu sebelum menerbitkan token.');
+    const resolvedExamId = examId || snapshot.exams[0]?.id || '';
+    const resolvedSubject = targetSubject || subjects[0] || '';
+
+    if (scopeType === 'EXAM' && !resolvedExamId) {
+      onNotify('warning', 'Buat jadwal ujian terlebih dahulu sebelum menerbitkan token ujian tertentu.');
       return;
     }
+    if (scopeType === 'SUBJECT' && !resolvedSubject) {
+      onNotify('warning', 'Belum ada mata pelajaran pada jadwal ujian.');
+      return;
+    }
+
     setGenerating(true);
     try {
       const res = await apiRequest<{ tokens: Array<{ code: string }> }>('/api/tokens/generate', {
         method: 'POST',
         token: authToken,
         body: {
-          exam_id: targetExam,
+          scope_type: scopeType,
+          exam_id: scopeType === 'EXAM' ? resolvedExamId : null,
+          target_subject: scopeType === 'SUBJECT' ? resolvedSubject : null,
+          is_unlock_token: isUnlockToken,
           student_id: studentId || null,
           expiry_minutes: expiryMinutes,
           count: studentId ? 1 : count,
         },
       });
-      onNotify('success', `Berhasil membuat ${res.tokens.length} token unik baru.`);
+      const label = isUnlockToken ? 'token buka kunci' : 'token ujian';
+      const firstCode = res.tokens[0]?.code;
+      onNotify(
+        'success',
+        res.tokens.length === 1 && firstCode
+          ? `Berhasil membuat ${label}: ${firstCode}`
+          : `Berhasil membuat ${res.tokens.length} ${label} unik baru.`
+      );
     } catch (err) {
       onNotify('danger', err instanceof ApiError ? err.message : 'Gagal membuat token.');
     } finally {
@@ -72,110 +134,256 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div>
-        <h1 className="text-2xl font-bold text-[#0B1F3A]">Manajemen Token Ujian</h1>
+        <h1 className="text-2xl font-bold text-[#0B1F3A]">Manajemen Token Ujian & Buka Kunci</h1>
         <p className="text-sm text-slate-600 mt-0.5">
-          Setiap token bersifat unik, memiliki masa berlaku, tidak dapat dipakai dua siswa, dan otomatis invalid jika
-          sesi dikunci.
+          Atur token untuk <strong>Semua Jenis Ujian</strong>, <strong>Berdasarkan Mata Pelajaran (Mapel)</strong>,
+          atau <strong>Ujian Tertentu</strong> — baik untuk masuk ujian maupun membuka sesi siswa yang terkunci.
         </p>
       </div>
 
       {/* Generate Token Form */}
       <form
         onSubmit={handleGenerate}
-        className="bg-white border border-slate-200 rounded-xl p-5 grid grid-cols-1 md:grid-cols-12 gap-4 items-end"
+        className="bg-white border border-slate-200 rounded-xl p-5 space-y-4"
       >
-        <div className="md:col-span-4">
-          <label className="block text-xs font-semibold text-slate-700 mb-1.5">Pilih Ujian</label>
-          <select
-            required
-            value={examId || snapshot.exams[0]?.id || ''}
-            onChange={(e) => setExamId(e.target.value)}
-            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-          >
-            {snapshot.exams.map((ex) => (
-              <option key={ex.id} value={ex.id}>
-                {ex.nama_ujian} ({ex.kelas})
-              </option>
-            ))}
-          </select>
+        {/* Row 1: Token Purpose + Scope Mode */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              Fungsi Token
+            </label>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setIsUnlockToken(false)}
+                className={`px-3 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 ${
+                  !isUnlockToken
+                    ? 'bg-[#0B1F3A] border-[#0B1F3A] text-white'
+                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                Token Masuk Ujian
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsUnlockToken(true);
+                  setExpiryMinutes(30);
+                }}
+                className={`px-3 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 ${
+                  isUnlockToken
+                    ? 'bg-amber-600 border-amber-600 text-white'
+                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <LockOpen className="w-3.5 h-3.5" />
+                Buka Siswa Terkunci
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              Cakupan Berlaku Token
+            </label>
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => setScopeType('ALL_EXAMS')}
+                className={`px-2.5 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-1 ${
+                  scopeType === 'ALL_EXAMS'
+                    ? 'bg-blue-700 border-blue-700 text-white'
+                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <Globe className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Semua Ujian</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setScopeType('SUBJECT');
+                  if (!targetSubject && subjects[0]) setTargetSubject(subjects[0]);
+                }}
+                className={`px-2.5 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-1 ${
+                  scopeType === 'SUBJECT'
+                    ? 'bg-blue-700 border-blue-700 text-white'
+                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Per Mapel</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setScopeType('EXAM')}
+                className={`px-2.5 py-2.5 rounded-lg border text-xs font-semibold transition-colors flex items-center justify-center gap-1 ${
+                  scopeType === 'EXAM'
+                    ? 'bg-blue-700 border-blue-700 text-white'
+                    : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <span className="truncate">Ujian Tertentu</span>
+              </button>
+            </div>
+          </div>
         </div>
 
-        <div className="md:col-span-3">
-          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-            Target Siswa (Opsional)
-          </label>
-          <select
-            value={studentId}
-            onChange={(e) => setStudentId(e.target.value)}
-            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-          >
-            <option value="">Umum (Terikat pada siswa pertama)</option>
-            {snapshot.students
-              .filter((s) => s.status === 'AKTIF')
-              .map((s) => (
+        {/* Row 2: Dynamic Target Selector + Student + Expiry + Count + Submit */}
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-end pt-2 border-t border-slate-100">
+          <div className="md:col-span-4">
+            {scopeType === 'ALL_EXAMS' ? (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Target Ujian
+                </label>
+                <div className="px-3 py-2 text-xs bg-blue-50/70 border border-blue-200 rounded-lg text-blue-900 font-medium">
+                  Berlaku untuk seluruh ujian berstatus AKTIF ({isUnlockToken ? 'buka kunci semua mapel' : 'lintas mapel'})
+                </div>
+              </div>
+            ) : scopeType === 'SUBJECT' ? (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Pilih Mata Pelajaran (Mapel)
+                </label>
+                <select
+                  required
+                  value={targetSubject || subjects[0] || ''}
+                  onChange={(e) => setTargetSubject(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                >
+                  {subjects.length === 0 ? (
+                    <option value="">Belum ada mata pelajaran</option>
+                  ) : (
+                    subjects.map((sub) => (
+                      <option key={sub} value={sub}>
+                        {sub}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+            ) : (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Pilih Ujian Tertentu
+                </label>
+                <select
+                  required
+                  value={examId || snapshot.exams[0]?.id || ''}
+                  onChange={(e) => setExamId(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                >
+                  {snapshot.exams.map((ex) => (
+                    <option key={ex.id} value={ex.id}>
+                      {ex.nama_ujian} — {ex.mata_pelajaran} ({ex.kelas})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+          </div>
+
+          <div className="md:col-span-3">
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              {isUnlockToken ? 'Target Siswa Terkunci (Opsional)' : 'Target Siswa (Opsional)'}
+            </label>
+            <select
+              value={studentId}
+              onChange={(e) => setStudentId(e.target.value)}
+              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+            >
+              <option value="">
+                {isUnlockToken
+                  ? 'Umum — berlaku untuk siswa terkunci pertama'
+                  : 'Umum — terikat pada siswa pertama'}
+              </option>
+              {sortedStudents.map((s) => (
                 <option key={s.id} value={s.id}>
+                  {lockedStudentIds.has(s.id) ? '[TERKUNCI] ' : ''}
                   {s.nis} — {s.nama} ({s.kelas})
                 </option>
               ))}
-          </select>
-        </div>
+            </select>
+          </div>
 
-        <div className="md:col-span-2">
-          <label className="block text-xs font-semibold text-slate-700 mb-1.5">Masa Berlaku</label>
-          <select
-            value={expiryMinutes}
-            onChange={(e) => setExpiryMinutes(Number(e.target.value))}
-            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-          >
-            <option value={30}>30 Menit</option>
-            <option value={60}>60 Menit</option>
-            <option value={120}>2 Jam</option>
-            <option value={240}>4 Jam</option>
-          </select>
-        </div>
+          <div className="md:col-span-2">
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">Masa Berlaku</label>
+            <select
+              value={expiryMinutes}
+              onChange={(e) => setExpiryMinutes(Number(e.target.value))}
+              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+            >
+              <option value={15}>15 Menit</option>
+              <option value={30}>30 Menit</option>
+              <option value={60}>60 Menit</option>
+              <option value={120}>2 Jam</option>
+              <option value={240}>4 Jam</option>
+              <option value={480}>8 Jam</option>
+            </select>
+          </div>
 
-        <div className="md:col-span-1">
-          <label className="block text-xs font-semibold text-slate-700 mb-1.5">Jumlah</label>
-          <input
-            type="number"
-            min={1}
-            max={50}
-            disabled={Boolean(studentId)}
-            value={studentId ? 1 : count}
-            onChange={(e) => setCount(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
-            className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 disabled:bg-slate-100"
-          />
-        </div>
+          <div className="md:col-span-1">
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">Jumlah</label>
+            <input
+              type="number"
+              min={1}
+              max={50}
+              disabled={Boolean(studentId)}
+              value={studentId ? 1 : count}
+              onChange={(e) => setCount(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
+              className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 disabled:bg-slate-100"
+            />
+          </div>
 
-        <div className="md:col-span-2">
-          <button
-            type="submit"
-            disabled={generating}
-            className="w-full py-2 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" />
-            {generating ? 'Membuat...' : 'Generate Token'}
-          </button>
+          <div className="md:col-span-2">
+            <button
+              type="submit"
+              disabled={generating}
+              className={`w-full py-2.5 px-4 rounded-lg disabled:opacity-50 text-white text-xs font-semibold transition-colors inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                isUnlockToken
+                  ? 'bg-amber-600 hover:bg-amber-700'
+                  : 'bg-blue-700 hover:bg-blue-800'
+              }`}
+            >
+              {isUnlockToken ? <LockOpen className="w-3.5 h-3.5" /> : <Plus className="w-4 h-4" />}
+              {generating ? 'Membuat...' : isUnlockToken ? 'Buat Token Buka' : 'Generate Token'}
+            </button>
+          </div>
         </div>
       </form>
 
       {/* Filter Bar */}
-      <div className="flex items-center justify-between gap-4">
-        <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
-          {(['ALL', 'ACTIVE', 'USED', 'INVALID', 'EXPIRED'] as const).map((st) => (
-            <button
-              key={st}
-              type="button"
-              onClick={() => setStatusFilter(st)}
-              className={`px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                statusFilter === st ? 'bg-white text-[#0B1F3A] shadow-xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              {st === 'ALL' ? 'Semua' : st}
-            </button>
-          ))}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg overflow-x-auto">
+            {(['ALL', 'ACTIVE', 'USED', 'INVALID', 'EXPIRED'] as const).map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setStatusFilter(st)}
+                className={`px-2.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                  statusFilter === st ? 'bg-white text-[#0B1F3A] shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {st === 'ALL' ? 'Semua' : st}
+              </button>
+            ))}
+          </div>
+
+          <select
+            value={kindFilter}
+            onChange={(e) => setKindFilter(e.target.value as 'ALL' | 'EXAM' | 'UNLOCK')}
+            aria-label="Filter jenis token"
+            className="px-3 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+          >
+            <option value="ALL">Semua Jenis Token</option>
+            <option value="EXAM">Token Masuk Ujian</option>
+            <option value="UNLOCK">Token Buka Kunci</option>
+          </select>
         </div>
         <span className="text-xs text-slate-500 font-mono tabular-nums">{filteredTokens.length} token</span>
       </div>
@@ -190,7 +398,7 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
                   <th className="py-3 px-4">Kode Token</th>
-                  <th className="py-3 px-4">Ujian</th>
+                  <th className="py-3 px-4">Cakupan / Mapel / Ujian</th>
                   <th className="py-3 px-4">Pengguna / Khusus Siswa</th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-4">Penerbit</th>
@@ -203,7 +411,11 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
                   <tr key={t.id} className="hover:bg-slate-50/70">
                     <td className="py-3 px-4 whitespace-nowrap">
                       <div className="flex items-center gap-2">
-                        <KeyRound className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+                        {t.is_unlock_token ? (
+                          <LockOpen className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        ) : (
+                          <KeyRound className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+                        )}
                         <span className="font-mono font-bold text-slate-900 tracking-wider">{t.code}</span>
                         <button
                           type="button"
@@ -219,10 +431,23 @@ export function TokensView({ snapshot, authToken, onNotify }: TokensViewProps) {
                         </button>
                       </div>
                       {t.is_unlock_token && (
-                        <div className="text-[11px] text-amber-700 font-medium mt-0.5">Token Buka Kunci</div>
+                        <div className="text-[11px] text-amber-700 font-semibold mt-0.5">
+                          Token Buka Kunci
+                        </div>
                       )}
                     </td>
-                    <td className="py-3 px-4 text-slate-700 max-w-[200px] truncate">{t.exam_nama}</td>
+                    <td className="py-3 px-4 text-slate-700 max-w-[230px]">
+                      <div className="font-semibold text-slate-900 truncate">
+                        {t.scope_label || t.exam_nama}
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {t.scope_type === 'ALL_EXAMS'
+                          ? 'Universal semua jenis ujian'
+                          : t.scope_type === 'SUBJECT'
+                          ? 'Berdasarkan mata pelajaran'
+                          : 'Ujian spesifik'}
+                      </div>
+                    </td>
                     <td className="py-3 px-4 text-slate-600">
                       {t.used_by_student_nama ? (
                         <span>

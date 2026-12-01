@@ -11,12 +11,16 @@ interface ViolationsViewProps {
 
 const EVENT_TYPES: Array<{ key: 'ALL' | ViolationType; label: string }> = [
   { key: 'ALL', label: 'Semua Event' },
-  { key: 'tab_switch', label: 'tab_switch' },
-  { key: 'window_blur', label: 'window_blur' },
-  { key: 'fullscreen_exit', label: 'fullscreen_exit' },
-  { key: 'page_visibility_hidden', label: 'page_visibility_hidden' },
-  { key: 'attempt_leave_page', label: 'attempt_leave_page' },
-  { key: 'session_reconnect', label: 'session_reconnect' },
+  { key: 'screenshot_attempt', label: 'screenshot_attempt (Tangkapan Layar)' },
+  { key: 'split_screen_resize', label: 'split_screen_resize (Split-Screen)' },
+  { key: 'copy_paste_attempt', label: 'copy_paste_attempt (Salin/Tempel)' },
+  { key: 'devtools_attempt', label: 'devtools_attempt (Inspect/Tab Ganda)' },
+  { key: 'tab_switch', label: 'tab_switch (Pindah Tab)' },
+  { key: 'window_blur', label: 'window_blur (Keluar Fokus)' },
+  { key: 'fullscreen_exit', label: 'fullscreen_exit (Keluar Fullscreen)' },
+  { key: 'page_visibility_hidden', label: 'page_visibility_hidden (Home/Pindah App)' },
+  { key: 'attempt_leave_page', label: 'attempt_leave_page (Tutup/Reload)' },
+  { key: 'session_reconnect', label: 'session_reconnect (Sambung Ulang)' },
 ];
 
 export function ViolationsView({ snapshot, onSelectSession }: ViolationsViewProps) {
@@ -42,22 +46,24 @@ export function ViolationsView({ snapshot, onSelectSession }: ViolationsViewProp
       <div>
         <h1 className="text-2xl font-bold text-[#0B1F3A]">Log Pelanggaran Langsung</h1>
         <p className="text-sm text-slate-600 mt-0.5">
-          Catatan seluruh event anomali browser yang dilaporkan secara server-side beserta timestamp server.
+          Catatan seluruh event anomali & percobaan kecurangan yang dilaporkan secara server-side beserta timestamp server.
         </p>
       </div>
 
-      {/* Honest Browser-Level Monitoring Notice */}
-      <div className="p-4 rounded-xl bg-blue-50/70 border border-blue-200 text-xs text-slate-700 flex items-start gap-2.5">
+      {/* Transparent Security Scope Notice */}
+      <div className="p-4 rounded-xl bg-blue-50/70 border border-blue-200 text-xs text-slate-700 flex items-start gap-2.5 leading-relaxed">
         <Info className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
         <span>
-          Sistem hanya mendeteksi dan mencatat event yang tersedia melalui API browser (
+          Sistem secara aktif mendeteksi <code className="font-mono text-blue-900">screenshot_attempt</code>,{' '}
+          <code className="font-mono text-blue-900">split_screen_resize</code>,{' '}
+          <code className="font-mono text-blue-900">copy_paste_attempt</code>,{' '}
+          <code className="font-mono text-blue-900">devtools_attempt</code>,{' '}
           <code className="font-mono text-blue-900">tab_switch</code>,{' '}
           <code className="font-mono text-blue-900">window_blur</code>,{' '}
-          <code className="font-mono text-blue-900">fullscreen_exit</code>,{' '}
-          <code className="font-mono text-blue-900">page_visibility_hidden</code>,{' '}
-          <code className="font-mono text-blue-900">attempt_leave_page</code>, dan{' '}
-          <code className="font-mono text-blue-900">session_reconnect</code>). Website tidak mengklaim dapat
-          mengontrol penuh sistem operasi atau mendeteksi penggunaan perangkat lain di luar browser.
+          <code className="font-mono text-blue-900">fullscreen_exit</code>, dan{' '}
+          <code className="font-mono text-blue-900">session_reconnect</code>, dilengkapi tirai proteksi layar
+          otomatis, blokir cetak, kunci 1 perangkat/tab, serta watermark identitas siswa (NIS & nama) sebagai jejak
+          anti-kebocoran soal.
         </span>
       </div>
 

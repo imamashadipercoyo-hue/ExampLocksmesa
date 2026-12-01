@@ -31,6 +31,8 @@ export function SessionDetailModal({
   const [error, setError] = useState('');
   const [expiryMinutes, setExpiryMinutes] = useState(30);
   const [unlocking, setUnlocking] = useState(false);
+  const [locking, setLocking] = useState(false);
+  const [lockReason, setLockReason] = useState('');
   const [issuedToken, setIssuedToken] = useState<TokenRecord | null>(null);
   const [copied, setCopied] = useState(false);
 
@@ -85,6 +87,29 @@ export function SessionDetailModal({
       setError(err instanceof ApiError ? err.message : 'Gagal membuka kunci peserta.');
     } finally {
       setUnlocking(false);
+    }
+  }
+
+  async function handleForceLock() {
+    if (!sessionId) return;
+    setLocking(true);
+    setError('');
+    try {
+      await apiRequest<{ session: ExamSession }>(`/api/sessions/${sessionId}/force-lock`, {
+        method: 'POST',
+        token: authToken,
+        body: { reason: lockReason.trim() || undefined },
+      });
+      setLockReason('');
+      onNotify(
+        'warning',
+        `Sesi ${detail?.student?.nama || 'peserta'} dikunci langsung secara realtime.`
+      );
+      await fetchDetail(sessionId);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Gagal mengunci sesi peserta.');
+    } finally {
+      setLocking(false);
     }
   }
 
@@ -187,6 +212,38 @@ export function SessionDetailModal({
                 </div>
               )}
 
+              {/* Remote Force-Lock Box (when student is still active/warning) */}
+              {detail.session.status !== 'LOCKED' && detail.session.status !== 'COMPLETED' && (
+                <div className="p-4 rounded-xl bg-red-50/70 border border-red-200 flex flex-col sm:flex-row items-stretch sm:items-end justify-between gap-3">
+                  <div className="flex-1 space-y-1.5">
+                    <div className="text-sm font-bold text-red-900 flex items-center gap-2">
+                      <Lock className="w-4 h-4 text-red-700" />
+                      Kunci Paksa Layar Peserta (Realtime)
+                    </div>
+                    <p className="text-xs text-red-800">
+                      Jika peserta terindikasi curang di ruang ujian, kunci layar mereka seketika dan nonaktifkan token
+                      aktif.
+                    </p>
+                    <input
+                      type="text"
+                      value={lockReason}
+                      onChange={(e) => setLockReason(e.target.value)}
+                      placeholder="Alasan opsional (misal: Membuka catatan / HP kedua)"
+                      className="w-full px-3 py-2 text-xs bg-white border border-red-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-red-600"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleForceLock}
+                    disabled={locking}
+                    className="min-h-[42px] px-4 py-2 rounded-lg bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    {locking ? 'Mengunci...' : 'KUNCI PAKSA'}
+                  </button>
+                </div>
+              )}
+
               {/* Unlock Action Box */}
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
                 <div className="space-y-1">
@@ -209,7 +266,7 @@ export function SessionDetailModal({
                     value={expiryMinutes}
                     onChange={(e) => setExpiryMinutes(Number(e.target.value))}
                     aria-label="Masa berlaku token baru"
-                    className="px-2.5 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    className="min-h-[42px] px-2.5 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
                   >
                     <option value={15}>15 menit</option>
                     <option value={30}>30 menit</option>
@@ -220,7 +277,7 @@ export function SessionDetailModal({
                     type="button"
                     onClick={handleUnlock}
                     disabled={unlocking}
-                    className="flex-1 sm:flex-none px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5"
+                    className="flex-1 sm:flex-none min-h-[42px] px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5"
                   >
                     <Unlock className="w-3.5 h-3.5" />
                     {unlocking ? 'Memproses...' : 'BUKA KUNCI'}

@@ -127,5 +127,13 @@ export function formatViolationLabel(type: ViolationType): string {
       return 'Mencoba Tinggalkan Halaman (attempt_leave_page)';
     case 'session_reconnect':
       return 'Sambung Ulang Sesi (session_reconnect)';
+    case 'screenshot_attempt':
+      return 'Percobaan Screenshot / Cetak (screenshot_attempt)';
+    case 'split_screen_resize':
+      return 'Split-Screen / Ubah Layar (split_screen_resize)';
+    case 'copy_paste_attempt':
+      return 'Percobaan Salin / Tempel (copy_paste_attempt)';
+    case 'devtools_attempt':
+      return 'Inspect / DevTools / Tab Ganda (devtools_attempt)';
   }
 }

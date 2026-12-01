@@ -1,16 +1,17 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Clock,
-  ExternalLink,
+  EyeOff,
   Info,
   Lock,
   LogOut,
   Maximize,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
 } from 'lucide-react';
 import { ApiError, apiRequest, getGoogleFormEmbedUrl } from '../lib/api';
 import type {
@@ -42,12 +43,102 @@ interface StudentPortalProps {
 
 type PortalStage = 'GATE' | 'INSTRUCTIONS' | 'ACTIVE_EXAM' | 'LOCKED' | 'COMPLETED';
 
+type FullscreenDoc = Document & {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+};
+
+type FullscreenEl = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+};
+
+type WakeLockSentinelLike = {
+  release: () => Promise<void>;
+};
+
+function isDocumentFullscreen(): boolean {
+  const doc = document as FullscreenDoc;
+  return Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+}
+
+async function requestDeviceFullscreen(): Promise<boolean> {
+  const el = document.documentElement as FullscreenEl;
+  if (el.requestFullscreen) {
+    await el.requestFullscreen();
+    return true;
+  }
+  if (el.webkitRequestFullscreen) {
+    await el.webkitRequestFullscreen();
+    return true;
+  }
+  return false;
+}
+
+async function exitDeviceFullscreen(): Promise<void> {
+  const doc = document as FullscreenDoc;
+  try {
+    if (doc.fullscreenElement && doc.exitFullscreen) {
+      await doc.exitFullscreen();
+    } else if (doc.webkitFullscreenElement && doc.webkitExitFullscreen) {
+      await doc.webkitExitFullscreen();
+    }
+  } catch {
+    // Ignore browser rejection
+  }
+}
+
+function overwriteClipboardForAntiScreenshot() {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      void navigator.clipboard
+        .writeText('UJIAN LOCK SMESA — Tangkapan layar dan penyalinan soal dilarang selama ujian.')
+        .catch(() => {});
+    }
+  } catch {
+    // Clipboard permission may be restricted
+  }
+}
+
+function triggerWarningFeedback(level: 1 | 2 | 3) {
+  try {
+    if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+      navigator.vibrate(level === 3 ? [350, 120, 350, 120, 450] : [220, 100, 220]);
+    }
+  } catch {
+    // Ignore unsupported vibration
+  }
+
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = level === 3 ? 'sawtooth' : 'triangle';
+    osc.frequency.setValueAtTime(level === 3 ? 520 : level === 2 ? 660 : 780, ctx.currentTime);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + (level === 3 ? 0.55 : 0.32));
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + (level === 3 ? 0.56 : 0.33));
+    setTimeout(() => {
+      ctx.close().catch(() => {});
+    }, 700);
+  } catch {
+    // Ignore autoplay restriction
+  }
+}
+
 export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps) {
   const [stage, setStage] = useState<PortalStage>('GATE');
   const [showGuide, setShowGuide] = useState(false);
 
-  // Public exam schedule list
+  // Public exam schedule list (ZERO Google Form URLs)
   const [publicExams, setPublicExams] = useState<PublicExamItem[]>([]);
+  const [selectedExamId, setSelectedExamId] = useState('');
   const [nis, setNis] = useState('');
   const [tokenCode, setTokenCode] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -59,11 +150,17 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
   const [student, setStudent] = useState<Student | null>(null);
   const [exam, setExam] = useState<Exam | null>(null);
 
-  // Warning modal state
+  // Lock, Anti-Screenshot Curtain, & Warning state
+  const [fullscreenSupported, setFullscreenSupported] = useState(true);
+  const [fullscreenBreach, setFullscreenBreach] = useState(false);
+  const [privacyCurtainReason, setPrivacyCurtainReason] = useState<string | null>(null);
+  const [lockedReasonNotice, setLockedReasonNotice] = useState('');
+  const [confirmCompleteOpen, setConfirmCompleteOpen] = useState(false);
   const [warningModal, setWarningModal] = useState<{
     level: 1 | 2;
     title: string;
     message: string;
+    reason: string;
   } | null>(null);
 
   // Unlock token input on LOCKED screen
@@ -72,8 +169,12 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
   const [unlockReadyHint, setUnlockReadyHint] = useState('');
   const [unlockSubmitting, setUnlockSubmitting] = useState(false);
 
-  // Exam timer
+  // Exam timer & live watermark timestamp
   const [remainingSeconds, setRemainingSeconds] = useState<number>(0);
+  const [timerInitialized, setTimerInitialized] = useState(false);
+  const [watermarkTime, setWatermarkTime] = useState(() =>
+    new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
+  );
 
   // Refs to prevent duplicate / false-positive violations
   const monitoringEnabledRef = useRef(false);
@@ -81,11 +182,20 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
   const completingRef = useRef(false);
   const bearerRef = useRef<string | null>(null);
   const stageRef = useRef<PortalStage>('GATE');
+  const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
+  const baselineViewportRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const gateFormRef = useRef<HTMLDivElement | null>(null);
   const pendingReturnNoticeRef = useRef<{
     level: 1 | 2;
     title: string;
     message: string;
+    reason: string;
   } | null>(null);
+
+  const activePublicExams = useMemo(
+    () => publicExams.filter((e) => e.status === 'AKTIF'),
+    [publicExams]
+  );
 
   useEffect(() => {
     bearerRef.current = bearerToken;
@@ -95,7 +205,19 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
     stageRef.current = stage;
   }, [stage]);
 
-  // Load public active exams for student reference
+  // Toggle body print-block class exclusively during ACTIVE_EXAM
+  useEffect(() => {
+    if (stage === 'ACTIVE_EXAM') {
+      document.body.classList.add('exam-active-lock');
+    } else {
+      document.body.classList.remove('exam-active-lock');
+    }
+    return () => {
+      document.body.classList.remove('exam-active-lock');
+    };
+  }, [stage]);
+
+  // Load public active exams for student reference (contains ZERO Google Form URLs)
   useEffect(() => {
     apiRequest<{ exams: PublicExamItem[] }>('/api/public/exams')
       .then((res) => setPublicExams(res.exams))
@@ -104,20 +226,120 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       });
   }, []);
 
-  // Countdown timer during ACTIVE_EXAM
+  // Countdown timer & dynamic forensic watermark clock during ACTIVE_EXAM
   useEffect(() => {
-    if (stage !== 'ACTIVE_EXAM' || !exam || !session?.started_at) return;
+    if (stage !== 'ACTIVE_EXAM' || !exam || !session?.started_at) {
+      setTimerInitialized(false);
+      return;
+    }
     const endMs = new Date(session.started_at).getTime() + exam.durasi * 60 * 1000;
     const tick = () => {
       const diff = Math.max(0, Math.floor((endMs - Date.now()) / 1000));
       setRemainingSeconds(diff);
+      setTimerInitialized(true);
+      setWatermarkTime(
+        new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
+      );
     };
     tick();
     const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
   }, [stage, exam, session?.started_at]);
 
-  // Student WebSocket connection (detects reconnects & receives proctor unlock notifications)
+  // Keep phone/tablet screen awake during ACTIVE_EXAM (Wake Lock API)
+  useEffect(() => {
+    if (stage !== 'ACTIVE_EXAM') {
+      if (wakeLockRef.current) {
+        wakeLockRef.current.release().catch(() => {});
+        wakeLockRef.current = null;
+      }
+      return;
+    }
+
+    let cancelled = false;
+    const requestWake = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinelLike> };
+        };
+        if (nav.wakeLock && !cancelled) {
+          wakeLockRef.current = await nav.wakeLock.request('screen');
+        }
+      } catch {
+        // Optional browser feature
+      }
+    };
+    void requestWake();
+
+    return () => {
+      cancelled = true;
+      if (wakeLockRef.current) {
+        wakeLockRef.current.release().catch(() => {});
+        wakeLockRef.current = null;
+      }
+    };
+  }, [stage]);
+
+  const reportViolation = useCallback(async (eventType: ViolationType, detail: string) => {
+    if (!monitoringEnabledRef.current || completingRef.current) return;
+    if (stageRef.current !== 'ACTIVE_EXAM') return;
+    const token = bearerRef.current;
+    if (!token) return;
+
+    // Cooldown 1800ms so simultaneous blur + visibilitychange counts as 1 clear incident
+    const now = Date.now();
+    if (
+      eventType !== 'session_reconnect' &&
+      eventType !== 'screenshot_attempt' &&
+      now - lastViolationTsRef.current < 1800
+    ) {
+      return;
+    }
+    if (eventType === 'screenshot_attempt' && now - lastViolationTsRef.current < 1000) {
+      return;
+    }
+    lastViolationTsRef.current = now;
+
+    try {
+      const res = await apiRequest<ViolationResponse>('/api/student/violation', {
+        method: 'POST',
+        token,
+        body: { event_type: eventType, detail },
+      });
+      if (!res.session) return;
+      setSession(res.session);
+
+      if (res.locked) {
+        monitoringEnabledRef.current = false;
+        setWarningModal(null);
+        setFullscreenBreach(false);
+        setPrivacyCurtainReason(null);
+        setConfirmCompleteOpen(false);
+        setLockedReasonNotice(detail);
+        setStage('LOCKED');
+        triggerWarningFeedback(3);
+        void exitDeviceFullscreen();
+      } else {
+        const level = (res.warning_level === 2 ? 2 : 1) as 1 | 2;
+        const notice = {
+          level,
+          title: res.modal_title,
+          message: res.modal_message,
+          reason: detail,
+        };
+        triggerWarningFeedback(level);
+        if (document.visibilityState === 'hidden') {
+          pendingReturnNoticeRef.current = notice;
+        } else {
+          setWarningModal(notice);
+        }
+      }
+    } catch {
+      // Network hiccup handled on reconnect
+    }
+  }, []);
+
+  // Student WebSocket connection (reconnect detection, proctor unlock, remote force-lock & single-device enforcement)
   useEffect(() => {
     if (!bearerToken || !session) return;
     let ws: WebSocket | null = null;
@@ -137,17 +359,54 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       };
       ws.onmessage = (ev) => {
         try {
-          const msg = JSON.parse(String(ev.data)) as { type?: string; message?: string };
+          const msg = JSON.parse(String(ev.data)) as {
+            type?: string;
+            message?: string;
+            session?: ExamSession;
+          };
           if (msg.type === 'student:unlock_ready' && msg.message) {
             setUnlockReadyHint(msg.message);
             onNotify('info', msg.message);
+          } else if (msg.type === 'student:force_locked') {
+            monitoringEnabledRef.current = false;
+            if (msg.session) setSession(msg.session);
+            setWarningModal(null);
+            setFullscreenBreach(false);
+            setPrivacyCurtainReason(null);
+            setConfirmCompleteOpen(false);
+            setLockedReasonNotice(
+              msg.message || 'Sesi ujian Anda dikunci langsung oleh pengawas ruang.'
+            );
+            setStage('LOCKED');
+            triggerWarningFeedback(3);
+            void exitDeviceFullscreen();
+            onNotify('danger', msg.message || 'Sesi ujian Anda dikunci langsung oleh pengawas.');
+          } else if (msg.type === 'student:session_replaced') {
+            closed = true;
+            monitoringEnabledRef.current = false;
+            void exitDeviceFullscreen();
+            setBearerToken(null);
+            setSession(null);
+            setStudent(null);
+            setExam(null);
+            setWarningModal(null);
+            setPrivacyCurtainReason(null);
+            setStage('GATE');
+            setError(
+              msg.message ||
+                'Sesi ujian Anda dibuka di tab atau perangkat lain. Layar ini ditutup otomatis.'
+            );
+            onNotify(
+              'danger',
+              msg.message || 'Sesi ujian dipindahkan ke perangkat/tab lain.'
+            );
           }
         } catch {
           // ignore
         }
       };
-      ws.onclose = () => {
-        if (!closed) {
+      ws.onclose = (ev) => {
+        if (!closed && ev.code !== 4001) {
           reconnectTimer = setTimeout(connect, 3000);
         }
       };
@@ -159,93 +418,129 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       if (reconnectTimer) clearTimeout(reconnectTimer);
       ws?.close();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bearerToken, session?.session_id]);
+  }, [bearerToken, session?.session_id, onNotify, reportViolation]);
 
-  const reportViolation = useCallback(async (eventType: ViolationType, detail: string) => {
-    if (!monitoringEnabledRef.current || completingRef.current) return;
-    if (stageRef.current !== 'ACTIVE_EXAM') return;
-    const token = bearerRef.current;
-    if (!token) return;
-
-    // Cooldown 1800ms so simultaneous blur + visibilitychange counts as 1 clear incident
-    const now = Date.now();
-    if (eventType !== 'session_reconnect' && now - lastViolationTsRef.current < 1800) {
-      return;
-    }
-    lastViolationTsRef.current = now;
-
-    try {
-      const res = await apiRequest<ViolationResponse>('/api/student/violation', {
-        method: 'POST',
-        token,
-        body: { event_type: eventType, detail },
-      });
-      if (!res.session) return;
-      setSession(res.session);
-
-      if (res.locked) {
-        monitoringEnabledRef.current = false;
-        setWarningModal(null);
-        setStage('LOCKED');
-        if (document.fullscreenElement) {
-          document.exitFullscreen().catch(() => {});
-        }
-      } else {
-        const notice = {
-          level: res.warning_level as 1 | 2,
-          title: res.modal_title,
-          message: res.modal_message,
-        };
-        if (document.visibilityState === 'hidden') {
-          pendingReturnNoticeRef.current = notice;
-        } else {
-          setWarningModal(notice);
-        }
-      }
-    } catch {
-      // Network hiccup handled on reconnect
-    }
-  }, []);
-
-  // Browser Event Listeners for Active Exam Monitoring
+  // Comprehensive Anti-Screenshot, Anti-Cheat, Split-Screen, Multi-Tab & Back-Lock Listeners
   useEffect(() => {
     if (stage !== 'ACTIVE_EXAM') {
       monitoringEnabledRef.current = false;
+      setPrivacyCurtainReason(null);
       return;
     }
 
-    // Small grace period after fullscreen enters so initial transition settles
-    const enableTimer = setTimeout(() => {
-      monitoringEnabledRef.current = true;
-    }, 900);
+    // Record baseline screen dimensions for split-screen / floating-window detection
+    baselineViewportRef.current = {
+      width: window.innerWidth,
+      height: window.innerHeight,
+    };
 
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        void reportViolation(
-          'tab_switch',
-          'document.visibilityState menjadi hidden (peserta meninggalkan tab ujian)'
+    // Lock body scrolling behind fixed exam container
+    const prevOverflow = document.body.style.overflow;
+    const prevOverscroll = document.body.style.overscrollBehavior;
+    document.body.style.overflow = 'hidden';
+    document.body.style.overscrollBehavior = 'none';
+
+    // Trap Android/iOS/Desktop browser Back button during ACTIVE_EXAM
+    const lockedUrl = window.location.href;
+    window.history.pushState({ smesaExamLock: true }, '', lockedUrl);
+    const onPopState = () => {
+      if (stageRef.current === 'ACTIVE_EXAM' && !completingRef.current) {
+        window.history.pushState({ smesaExamLock: true }, '', lockedUrl);
+        onNotify(
+          'warning',
+          'Tombol Kembali dikunci selama ujian berlangsung. Gunakan tombol Selesai setelah mengirim jawaban.'
         );
-      } else if (document.visibilityState === 'visible' && pendingReturnNoticeRef.current) {
-        setWarningModal(pendingReturnNoticeRef.current);
-        pendingReturnNoticeRef.current = null;
       }
     };
 
+    // Multi-Tab guard via BroadcastChannel
+    let tabChannel: BroadcastChannel | null = null;
+    const tabInstanceId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        tabChannel = new BroadcastChannel('smesa-exam-lock-channel');
+        tabChannel.postMessage({ type: 'exam_tab_active', tabId: tabInstanceId });
+        tabChannel.onmessage = (ev) => {
+          const data = ev.data as { type?: string; tabId?: string } | null;
+          if (!data || data.tabId === tabInstanceId) return;
+          if (data.type === 'exam_tab_active' && monitoringEnabledRef.current) {
+            tabChannel?.postMessage({ type: 'exam_tab_conflict', tabId: tabInstanceId });
+            setPrivacyCurtainReason('Terdeteksi tab ujian ganda dibuka pada browser yang sama.');
+            void reportViolation(
+              'devtools_attempt',
+              'Terdeteksi membuka tab ujian ganda secara bersamaan pada perangkat yang sama'
+            );
+          }
+        };
+      }
+    } catch {
+      // BroadcastChannel optional
+    }
+
+    // Grace period after fullscreen transition settles
+    const enableTimer = setTimeout(() => {
+      baselineViewportRef.current = {
+        width: window.innerWidth,
+        height: window.innerHeight,
+      };
+      monitoringEnabledRef.current = true;
+    }, 950);
+
+    const triggerScreenshotShield = (reason: string) => {
+      setPrivacyCurtainReason(reason);
+      overwriteClipboardForAntiScreenshot();
+      void reportViolation('screenshot_attempt', reason);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        // Instantly cover exam content so mobile recent-apps preview / screenshot switchers see blank shield
+        setPrivacyCurtainReason('Layar soal disembunyikan karena Anda berpindah tab atau aplikasi.');
+        void reportViolation(
+          'tab_switch',
+          'Peserta meninggalkan tab / berpindah ke aplikasi lain saat ujian berlangsung'
+        );
+      } else if (document.visibilityState === 'visible') {
+        if (pendingReturnNoticeRef.current) {
+          setWarningModal(pendingReturnNoticeRef.current);
+          pendingReturnNoticeRef.current = null;
+        }
+        if (fullscreenSupported && !isDocumentFullscreen() && monitoringEnabledRef.current) {
+          setFullscreenBreach(true);
+        }
+      }
+    };
+
+    const onPageHide = () => {
+      if (!monitoringEnabledRef.current || completingRef.current) return;
+      setPrivacyCurtainReason('Halaman ujian disembunyikan dari layar utama.');
+      void reportViolation(
+        'page_visibility_hidden',
+        'Halaman ujian disembunyikan (tombol Home / pindah aplikasi di perangkat)'
+      );
+    };
+
     const onFullscreenChange = () => {
-      if (!document.fullscreenElement && monitoringEnabledRef.current && !completingRef.current) {
-        void reportViolation('fullscreen_exit', 'Peserta keluar dari mode Fullscreen saat ujian berlangsung');
+      if (!isDocumentFullscreen() && monitoringEnabledRef.current && !completingRef.current) {
+        setFullscreenBreach(true);
+        void reportViolation('fullscreen_exit', 'Peserta keluar dari mode Layar Penuh (Fullscreen)');
+      } else if (isDocumentFullscreen()) {
+        setFullscreenBreach(false);
       }
     };
 
     const onWindowBlur = () => {
-      // Important: clicking inside the embedded Google Form iframe blurs the parent window
-      // while document.activeElement becomes that IFRAME. Do NOT falsely penalize answering the form!
+      // Immediately evaluate if user clicked inside Google Form iframe or left the exam window
       setTimeout(() => {
         if (document.activeElement?.tagName === 'IFRAME') return;
         if (document.visibilityState === 'hidden') return; // Handled by visibilitychange
-        void reportViolation('window_blur', 'Jendela browser ujian kehilangan fokus');
-      }, 120);
+        if (!monitoringEnabledRef.current || completingRef.current) return;
+        setPrivacyCurtainReason('Layar ujian dilindungi karena fokus berpindah ke jendela atau overlay lain.');
+        void reportViolation(
+          'window_blur',
+          'Layar ujian kehilangan fokus (membuka jendela lain, snipping tool, atau split-screen)'
+        );
+      }, 150);
     };
 
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
@@ -255,20 +550,170 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       e.returnValue = '';
     };
 
+    const onBeforePrint = () => {
+      if (!monitoringEnabledRef.current || completingRef.current) return;
+      triggerScreenshotShield('Percobaan mencetak atau menyimpan soal sebagai PDF terdeteksi');
+    };
+
+    const onResize = () => {
+      if (!monitoringEnabledRef.current || completingRef.current) return;
+      const base = baselineViewportRef.current;
+      if (base.width < 200) return;
+
+      const curW = window.innerWidth;
+      const curH = window.innerHeight;
+      // Ignore normal orientation swap (width & height swapped)
+      const isOrientationSwap =
+        Math.abs(curW - base.height) < 120 && Math.abs(curH - base.width) < 120;
+      if (isOrientationSwap) {
+        baselineViewportRef.current = { width: curW, height: curH };
+        return;
+      }
+
+      // Split-screen / floating window detection: width suddenly narrows < 72% of initial width
+      if (curW < base.width * 0.72) {
+        setPrivacyCurtainReason('Mode Split-Screen atau jendela mengambang terdeteksi dan dilarang!');
+        void reportViolation(
+          'split_screen_resize',
+          `Ukuran layar menyusut drastis (${curW}x${curH} dari ${base.width}x${base.height}) — indikasi split-screen / multi-window`
+        );
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase();
+      const ctrlOrMeta = e.ctrlKey || e.metaKey;
+
+      // 1. Screenshot / Print / Screen-Capture Shortcuts (Windows, macOS, Chromebook, Android keyboard)
+      const isScreenshotShortcut =
+        e.key === 'PrintScreen' ||
+        e.code === 'PrintScreen' ||
+        (e.metaKey && e.shiftKey && ['3', '4', '5', '6', 's'].includes(key)) ||
+        (e.ctrlKey && e.shiftKey && ['s', 'p'].includes(key)) ||
+        (ctrlOrMeta && key === 'p');
+
+      if (isScreenshotShortcut) {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerScreenshotShield(
+          `Percobaan screenshot / cetak soal terdeteksi (tombol ${e.key})`
+        );
+        return;
+      }
+
+      // 2. Inspect / DevTools / View Source / Save Page / Address Bar shortcuts
+      const isDevtoolsShortcut =
+        e.key === 'F12' ||
+        (ctrlOrMeta && ['u', 's', 'l'].includes(key)) ||
+        (ctrlOrMeta && e.shiftKey && ['i', 'j', 'c', 'k'].includes(key));
+
+      if (isDevtoolsShortcut) {
+        e.preventDefault();
+        e.stopPropagation();
+        void reportViolation(
+          'devtools_attempt',
+          `Percobaan membuka Inspect / Source / DevTools (${e.key})`
+        );
+        return;
+      }
+
+      // 3. Copy / Cut / Paste / Select All shortcuts outside allowed inputs
+      if (ctrlOrMeta && ['c', 'x', 'v', 'a'].includes(key)) {
+        e.preventDefault();
+        e.stopPropagation();
+        void reportViolation(
+          'copy_paste_attempt',
+          `Percobaan salin/tempel konten soal (Ctrl/Cmd+${key.toUpperCase()})`
+        );
+      }
+    };
+
+    // Some OS intercept PrintScreen on keydown and only deliver keyup to browser
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'PrintScreen' || e.code === 'PrintScreen') {
+        e.preventDefault();
+        e.stopPropagation();
+        triggerScreenshotShield('Tombol PrintScreen (tangkapan layar) terdeteksi');
+      }
+    };
+
+    const onClipboardBlocked = (e: ClipboardEvent) => {
+      e.preventDefault();
+      if (!monitoringEnabledRef.current || completingRef.current) return;
+      void reportViolation(
+        'copy_paste_attempt',
+        `Percobaan ${e.type === 'paste' ? 'menempel (paste)' : 'menyalin (copy/cut)'} konten soal`
+      );
+    };
+
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+
+    const onDragStart = (e: DragEvent) => {
+      e.preventDefault();
+    };
+
+    // Lightweight docked DevTools detector on desktop (non-touch devices)
+    const isCoarsePointer =
+      typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
+    const devtoolsCheckInterval = !isCoarsePointer
+      ? setInterval(() => {
+          if (!monitoringEnabledRef.current || completingRef.current) return;
+          const widthGap = window.outerWidth - window.innerWidth;
+          const heightGap = window.outerHeight - window.innerHeight;
+          if (widthGap > 220 || heightGap > 240) {
+            setPrivacyCurtainReason('Panel pengembang (DevTools) terdeteksi terbuka pada browser.');
+            void reportViolation(
+              'devtools_attempt',
+              'Terdeteksi panel Inspect / DevTools terbuka saat ujian berlangsung'
+            );
+          }
+        }, 2500)
+      : null;
+
     document.addEventListener('visibilitychange', onVisibilityChange);
     document.addEventListener('fullscreenchange', onFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', onFullscreenChange as EventListener);
+    document.addEventListener('copy', onClipboardBlocked, true);
+    document.addEventListener('cut', onClipboardBlocked, true);
+    document.addEventListener('paste', onClipboardBlocked, true);
+    document.addEventListener('dragstart', onDragStart, true);
+    window.addEventListener('pagehide', onPageHide);
     window.addEventListener('blur', onWindowBlur);
     window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('beforeprint', onBeforePrint);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('keyup', onKeyUp, true);
+    window.addEventListener('contextmenu', onContextMenu);
 
     return () => {
       clearTimeout(enableTimer);
+      if (devtoolsCheckInterval) clearInterval(devtoolsCheckInterval);
+      if (tabChannel) tabChannel.close();
       monitoringEnabledRef.current = false;
+      document.body.style.overflow = prevOverflow;
+      document.body.style.overscrollBehavior = prevOverscroll;
       document.removeEventListener('visibilitychange', onVisibilityChange);
       document.removeEventListener('fullscreenchange', onFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', onFullscreenChange as EventListener);
+      document.removeEventListener('copy', onClipboardBlocked, true);
+      document.removeEventListener('cut', onClipboardBlocked, true);
+      document.removeEventListener('paste', onClipboardBlocked, true);
+      document.removeEventListener('dragstart', onDragStart, true);
+      window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('beforeprint', onBeforePrint);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('popstate', onPopState);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('keyup', onKeyUp, true);
+      window.removeEventListener('contextmenu', onContextMenu);
     };
-  }, [stage, reportViolation]);
+  }, [stage, fullscreenSupported, reportViolation, onNotify]);
 
   async function handleValidateToken(e: FormEvent) {
     e.preventDefault();
@@ -277,14 +722,19 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
     try {
       const payload = await apiRequest<StudentSessionPayload>('/api/student/validate-token', {
         method: 'POST',
-        body: { nis, token_code: tokenCode },
+        body: {
+          nis,
+          token_code: tokenCode,
+          exam_id: selectedExamId || undefined,
+        },
       });
       setBearerToken(payload.token);
       setSession(payload.session);
       setStudent(payload.student);
       setExam(payload.exam);
+      setLockedReasonNotice('');
       setStage('INSTRUCTIONS');
-      onNotify('success', `Selamat datang, ${payload.student.nama}. Silakan baca petunjuk ujian.`);
+      onNotify('success', `Selamat datang, ${payload.student.nama}. Silakan baca tata tertib ujian.`);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Gagal memvalidasi token ujian.');
     } finally {
@@ -295,10 +745,18 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
   async function handleActivateFullscreen() {
     if (!bearerToken) return;
     setError('');
+    let nativeFullscreenOk = false;
     try {
-      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
-        await document.documentElement.requestFullscreen();
-      }
+      nativeFullscreenOk = await requestDeviceFullscreen();
+    } catch {
+      nativeFullscreenOk = false;
+    }
+
+    setFullscreenSupported(nativeFullscreenOk);
+    setFullscreenBreach(false);
+    setPrivacyCurtainReason(null);
+
+    try {
       const res = await apiRequest<{ session: ExamSession }>('/api/student/fullscreen', {
         method: 'POST',
         token: bearerToken,
@@ -306,36 +764,29 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       setSession(res.session);
       setWarningModal(null);
       setStage('ACTIVE_EXAM');
-    } catch (err) {
-      if (err instanceof ApiError) {
-        setError(err.message);
-      } else {
-        // Fallback if sandboxed iframe blocks fullscreen API: still register start and notify clearly
-        try {
-          const res = await apiRequest<{ session: ExamSession }>('/api/student/fullscreen', {
-            method: 'POST',
-            token: bearerToken,
-          });
-          setSession(res.session);
-          setWarningModal(null);
-          setStage('ACTIVE_EXAM');
-          onNotify('warning', 'Browser membatasi Fullscreen API. Monitoring tab & fokus tetap aktif.');
-        } catch (innerErr) {
-          setError(innerErr instanceof ApiError ? innerErr.message : 'Gagal memulai sesi ujian.');
-        }
+      if (!nativeFullscreenOk) {
+        onNotify(
+          'info',
+          'Mode layar terkunci HP/Perangkat aktif. Proteksi anti-screenshot, anti-pindah aplikasi, dan watermark berjalan penuh.'
+        );
       }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Gagal memulai sesi ujian.');
     }
   }
 
   async function handleReturnToFullscreen() {
     setWarningModal(null);
-    if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+    setPrivacyCurtainReason(null);
+    let ok = isDocumentFullscreen();
+    if (!ok) {
       try {
-        await document.documentElement.requestFullscreen();
+        ok = await requestDeviceFullscreen();
       } catch {
-        // ignore if blocked
+        ok = false;
       }
     }
+    setFullscreenBreach(false);
     if (bearerToken) {
       apiRequest('/api/student/fullscreen', { method: 'POST', token: bearerToken }).catch(() => {});
     }
@@ -358,8 +809,11 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       setSession(res.session);
       setUnlockCode('');
       setUnlockReadyHint('');
+      setLockedReasonNotice('');
+      setFullscreenBreach(false);
+      setPrivacyCurtainReason(null);
       setStage('INSTRUCTIONS');
-      onNotify('success', 'Sesi berhasil dibuka kembali. Aktifkan Fullscreen untuk melanjutkan ujian.');
+      onNotify('success', 'Sesi berhasil dibuka kembali! Kunci layar penuh untuk melanjutkan ujian.');
     } catch (err) {
       setUnlockError(err instanceof ApiError ? err.message : 'Token baru tidak valid.');
     } finally {
@@ -369,17 +823,17 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
 
   async function handleCompleteExam() {
     if (!bearerToken) return;
+    setConfirmCompleteOpen(false);
     completingRef.current = true;
     monitoringEnabledRef.current = false;
+    setPrivacyCurtainReason(null);
     try {
       const res = await apiRequest<{ session: ExamSession }>('/api/student/complete', {
         method: 'POST',
         token: bearerToken,
       });
       setSession(res.session);
-      if (document.fullscreenElement) {
-        document.exitFullscreen().catch(() => {});
-      }
+      await exitDeviceFullscreen();
       setStage('COMPLETED');
       onNotify('success', 'Ujian Anda telah selesai dan tercatat di sistem.');
     } catch (err) {
@@ -399,7 +853,16 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
     setTokenCode('');
     setUnlockCode('');
     setWarningModal(null);
+    setFullscreenBreach(false);
+    setPrivacyCurtainReason(null);
+    setLockedReasonNotice('');
+    setConfirmCompleteOpen(false);
     setStage('GATE');
+  }
+
+  function handleQuickSelectExam(examId: string) {
+    setSelectedExamId(examId);
+    gateFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
   const formatCountdown = (totalSec: number) => {
@@ -411,117 +874,293 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
   };
 
   // =========================================================================
-  // ACTIVE EXAM WORKSPACE (FULLSCREEN + GOOGLE FORM + WARNING MODALS)
+  // ACTIVE EXAM WORKSPACE (TRUE LOCKED VIEWPORT + ANTI-SCREENSHOT SHIELD)
   // =========================================================================
   if (stage === 'ACTIVE_EXAM' && exam && student && session) {
     const embedUrl = getGoogleFormEmbedUrl(exam.google_form_url);
+    const shieldExamContent =
+      Boolean(warningModal) || fullscreenBreach || Boolean(privacyCurtainReason);
+    const isTimeUp = timerInitialized && remainingSeconds === 0;
+    const watermarkText = `${student.nis} · ${student.nama} · ${student.kelas} · ${watermarkTime}`;
+
     return (
-      <div className="h-screen w-screen flex flex-col bg-slate-100 overflow-hidden">
-        {/* Compact High-Contrast Exam Header */}
-        <header className="h-14 shrink-0 bg-[#0B1F3A] text-white px-5 flex items-center justify-between gap-4 border-b border-blue-900">
-          <div className="flex items-center gap-3 min-w-0">
-            <BrandMark size="sm" />
+      <div
+        onContextMenu={(e) => e.preventDefault()}
+        className="exam-shield-root fixed inset-0 z-40 h-[100dvh] w-screen flex flex-col bg-[#0B1F3A] overflow-hidden overscroll-none select-none"
+      >
+        {/* Ultra-Compact Mobile-First Locked Exam Header (<8% mobile height) */}
+        <header className="shrink-0 bg-[#0B1F3A] text-white px-2.5 sm:px-5 h-12 sm:h-14 flex items-center justify-between gap-2 sm:gap-4 border-b border-blue-900/80">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+            <BrandMark size="xs" />
             <div className="min-w-0">
-              <div className="text-sm font-bold truncate">{exam.nama_ujian}</div>
-              <div className="text-xs text-blue-200 truncate">
-                {student.nama} · NIS {student.nis} · {student.kelas}
+              <div className="text-xs sm:text-sm font-bold truncate leading-tight">
+                {exam.nama_ujian}
+              </div>
+              <div className="text-[10px] sm:text-xs text-blue-200 truncate leading-tight">
+                {student.nama} · {student.kelas}
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-5 shrink-0">
-            <div className="hidden sm:flex items-center gap-2 text-xs text-blue-100">
-              <span>Pelanggaran:</span>
-              <span
-                className={`font-mono tabular-nums font-bold ${
-                  session.violation_count === 0
-                    ? 'text-emerald-300'
-                    : session.violation_count === 1
-                    ? 'text-amber-300'
-                    : 'text-red-300'
-                }`}
-              >
-                {session.violation_count}/3
-              </span>
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            {/* Violation Counter */}
+            <div
+              className={`px-2 py-1 rounded-md text-[11px] sm:text-xs font-mono tabular-nums font-bold border ${
+                session.violation_count === 0
+                  ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-300'
+                  : session.violation_count === 1
+                  ? 'bg-amber-950/80 border-amber-400/60 text-amber-300'
+                  : 'bg-red-950/90 border-red-400/70 text-red-200'
+              }`}
+              title="Jumlah pelanggaran tercatat"
+            >
+              <span className="hidden md:inline">Pelanggaran: </span>
+              {session.violation_count}/3
             </div>
 
-            <div className="flex items-center gap-1.5 font-mono tabular-nums text-sm font-semibold text-white bg-white/10 px-3 py-1 rounded-md">
-              <Clock className="w-3.5 h-3.5 text-blue-300" />
-              {formatCountdown(remainingSeconds)}
+            {/* Countdown Timer */}
+            <div
+              className={`flex items-center gap-1 font-mono tabular-nums text-xs sm:text-sm font-semibold px-2 sm:px-3 py-1 rounded-md ${
+                isTimeUp || remainingSeconds <= 300
+                  ? 'bg-red-700 text-white'
+                  : 'bg-white/10 text-white'
+              }`}
+            >
+              <Clock className="w-3.5 h-3.5 text-blue-200 shrink-0" />
+              <span>{formatCountdown(remainingSeconds)}</span>
             </div>
 
+            {/* Complete Exam Trigger */}
             <button
               type="button"
-              onClick={handleCompleteExam}
-              className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              onClick={() => setConfirmCompleteOpen(true)}
+              className="min-h-[36px] sm:min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white text-xs font-bold transition-colors whitespace-nowrap shrink-0"
             >
-              Selesai Ujian
+              Selesai
             </button>
           </div>
         </header>
 
-        {/* Embedded Google Form Area */}
-        <main className="flex-1 relative bg-white">
+        {/* Time-Up Urgent Bar */}
+        {isTimeUp && (
+          <div className="shrink-0 bg-red-700 text-white px-3 py-2 text-xs font-bold flex items-center justify-between gap-3">
+            <span>Waktu ujian telah habis! Segera tekan Kirim (Submit) pada formulir lalu tekan Selesai.</span>
+            <button
+              type="button"
+              onClick={() => setConfirmCompleteOpen(true)}
+              className="px-3 py-1 rounded bg-white text-red-800 font-bold text-xs whitespace-nowrap shrink-0"
+            >
+              Selesaikan Sekarang
+            </button>
+          </div>
+        )}
+
+        {/* Embedded Google Form Area + Dynamic Forensic Anti-Leak Watermark + Instant Blackout Shields */}
+        <main className="flex-1 relative bg-white overflow-hidden">
           <iframe
             src={embedUrl}
-            title={exam.nama_ujian}
-            className="w-full h-full border-0"
-            sandbox="allow-forms allow-scripts allow-same-origin allow-popups"
+            title="Lembar Soal Ujian Terkunci"
+            className={`w-full h-full border-0 transition-opacity duration-75 ${
+              shieldExamContent ? 'opacity-0 pointer-events-none invisible' : 'opacity-100 visible'
+            }`}
+            sandbox="allow-forms allow-scripts allow-same-origin"
+            referrerPolicy="no-referrer"
           />
 
-          {/* Subtle bottom info bar for Google Form submission confirmation */}
-          <div className="absolute bottom-3 left-3 right-3 pointer-events-none flex justify-end">
-            <div className="pointer-events-auto bg-[#0B1F3A]/90 text-blue-100 text-xs px-3.5 py-2 rounded-lg shadow-md flex items-center gap-3">
-              <span>Pastikan tombol Kirim (Submit) pada Google Form telah diklik sebelum klik Selesai Ujian.</span>
-              <a
-                href={exam.google_form_url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-white underline inline-flex items-center gap-1 whitespace-nowrap font-medium"
-                onClick={() => {
-                  // Clicking external link would trigger blur; warn user to stay inside iframe
-                }}
-              >
-                <ExternalLink className="w-3 h-3" />
-                Tautan Form
-              </a>
-            </div>
-          </div>
-        </main>
-
-        {/* WARNING 1 / WARNING 2 MODAL */}
-        {warningModal && (
-          <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
-            <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full shadow-2xl overflow-hidden">
-              <div
-                className={`px-6 py-4 flex items-center gap-3 text-white ${
-                  warningModal.level === 2 ? 'bg-red-700' : 'bg-amber-600'
-                }`}
-              >
-                <AlertTriangle className="w-6 h-6 shrink-0" />
-                <div>
-                  <h2 className="text-lg font-extrabold tracking-tight">{warningModal.title}</h2>
-                  <p className="text-xs opacity-90">
-                    Pelanggaran ke-{session.violation_count} dari batas maksimal 3 pelanggaran
-                  </p>
+          {/* Dynamic Forensic Anti-Screenshot / Anti-Photo Identity Overlay (pointer-events-none) */}
+          {!shieldExamContent && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none select-none absolute inset-0 z-10 overflow-hidden grid grid-cols-2 sm:grid-cols-3 gap-6 p-4 opacity-[0.065]"
+            >
+              {Array.from({ length: 12 }).map((_, idx) => (
+                <div
+                  key={idx}
+                  className="flex items-center justify-center -rotate-24 text-[11px] sm:text-xs font-mono font-bold text-slate-900 whitespace-nowrap"
+                >
+                  {watermarkText}
                 </div>
-              </div>
-              <div className="p-6 space-y-5">
-                <p className="text-sm text-slate-800 whitespace-pre-line leading-relaxed font-medium">
-                  {warningModal.message}
-                </p>
-                <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600">
-                  Jika terjadi pelanggaran hingga ke-3, sesi ujian Anda akan <strong>dikunci otomatis</strong> dan Anda
-                  harus meminta <strong>TOKEN BARU</strong> kepada pengawas ruang.
+              ))}
+            </div>
+          )}
+
+          {/* Instant Anti-Screenshot / Focus-Loss / Split-Screen Opaque Blackout Curtain */}
+          {privacyCurtainReason && !warningModal && (
+            <div className="absolute inset-0 z-30 bg-[#0B1F3A] text-white flex items-center justify-center p-4 sm:p-6">
+              <div className="max-w-md w-full bg-white text-slate-900 rounded-2xl p-6 shadow-2xl space-y-4 text-center">
+                <div className="w-14 h-14 rounded-full bg-red-100 text-red-700 mx-auto flex items-center justify-center">
+                  <EyeOff className="w-7 h-7" />
+                </div>
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-red-700">
+                    Proteksi Anti-Screenshot & Anti-Kecurangan
+                  </div>
+                  <h2 className="text-lg font-extrabold text-[#0B1F3A]">Layar Soal Disembunyikan</h2>
+                  <p className="text-sm text-slate-600 leading-relaxed">{privacyCurtainReason}</p>
                 </div>
                 <button
                   type="button"
                   onClick={handleReturnToFullscreen}
-                  className="w-full py-2.5 px-4 rounded-lg bg-[#0B1F3A] hover:bg-blue-900 text-white text-sm font-semibold transition-colors flex items-center justify-center gap-2"
+                  className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-[#0B1F3A] hover:bg-blue-900 text-white text-sm font-bold transition-colors flex items-center justify-center gap-2"
                 >
                   <Maximize className="w-4 h-4" />
-                  Kembali ke Mode Fullscreen & Lanjutkan
+                  Kembali ke Layar Soal Terkunci
                 </button>
+              </div>
+            </div>
+          )}
+
+          {/* Opaque Fullscreen Lock Shield when student exits fullscreen */}
+          {fullscreenBreach && !privacyCurtainReason && !warningModal && (
+            <div className="absolute inset-0 z-30 bg-[#0B1F3A] text-white flex items-center justify-center p-4 sm:p-6">
+              <div className="max-w-md w-full bg-white text-slate-900 rounded-2xl p-6 shadow-2xl space-y-4 text-center">
+                <div className="w-14 h-14 rounded-full bg-amber-100 text-amber-700 mx-auto flex items-center justify-center">
+                  <Lock className="w-7 h-7" />
+                </div>
+                <div className="space-y-1.5">
+                  <h2 className="text-lg font-extrabold text-[#0B1F3A]">Layar Soal Disembunyikan</h2>
+                  <p className="text-sm text-slate-600 leading-relaxed">
+                    Anda keluar dari mode Layar Penuh. Soal ujian dikunci sementara hingga Anda kembali ke mode
+                    Fullscreen.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleReturnToFullscreen}
+                  className="w-full min-h-[48px] px-4 py-3 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-bold transition-colors flex items-center justify-center gap-2"
+                >
+                  <Maximize className="w-4 h-4" />
+                  Kembali ke Layar Penuh & Lanjutkan
+                </button>
+              </div>
+            </div>
+          )}
+        </main>
+
+        {/* Secure Footer Strip (No external Google Form link shown) */}
+        <footer className="shrink-0 bg-slate-900 text-blue-100/90 px-3 sm:px-5 py-1.5 pb-[max(0.375rem,env(safe-area-inset-bottom))] text-[11px] flex items-center justify-between gap-2 border-t border-slate-800">
+          <span className="inline-flex items-center gap-1.5 truncate">
+            <Lock className="w-3 h-3 text-emerald-400 shrink-0" />
+            <span className="truncate">
+              Layar Terkunci · Anti-Screenshot & Tautan Disembunyikan
+            </span>
+          </span>
+          <span className="hidden sm:inline text-blue-200/80 whitespace-nowrap">
+            Tekan Kirim (Submit) di formulir sebelum klik Selesai
+          </span>
+        </footer>
+
+        {/* CRYSTAL-CLEAR WARNING 1 / WARNING 2 FULL-SCREEN BLOCKING MODAL */}
+        {warningModal && (
+          <div className="fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="bg-white border-2 border-white/20 rounded-2xl max-w-md w-full shadow-2xl overflow-hidden">
+              <div
+                className={`px-5 py-5 flex items-center gap-3.5 text-white ${
+                  warningModal.level === 2 ? 'bg-red-700' : 'bg-amber-600'
+                }`}
+              >
+                <div className="w-12 h-12 rounded-xl bg-white/20 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-7 h-7" />
+                </div>
+                <div>
+                  <div className="text-[11px] font-bold uppercase tracking-wider opacity-90">
+                    Pelanggaran {session.violation_count} dari 3
+                  </div>
+                  <h2 className="text-xl font-black tracking-tight leading-tight">
+                    {warningModal.title}
+                  </h2>
+                </div>
+              </div>
+
+              <div className="p-5 sm:p-6 space-y-4">
+                {/* Visual 3-Step Violation Bar */}
+                <div className="grid grid-cols-3 gap-2">
+                  {[1, 2, 3].map((step) => (
+                    <div
+                      key={step}
+                      className={`h-2 rounded-full ${
+                        step <= session.violation_count
+                          ? warningModal.level === 2
+                            ? 'bg-red-600'
+                            : 'bg-amber-500'
+                          : 'bg-slate-200'
+                      }`}
+                    />
+                  ))}
+                </div>
+
+                <p className="text-base text-slate-900 whitespace-pre-line leading-snug font-bold">
+                  {warningModal.message}
+                </p>
+
+                <div className="p-3.5 rounded-xl bg-slate-100 border border-slate-200 text-xs text-slate-700 space-y-1">
+                  <div className="font-bold text-slate-900">Detail Aktivitas Terdeteksi:</div>
+                  <div>{warningModal.reason}</div>
+                </div>
+
+                <div
+                  className={`p-3.5 rounded-xl border text-xs leading-relaxed font-medium ${
+                    warningModal.level === 2
+                      ? 'bg-red-50 border-red-300 text-red-900'
+                      : 'bg-amber-50 border-amber-300 text-amber-900'
+                  }`}
+                >
+                  {warningModal.level === 2 ? (
+                    <>
+                      <strong>PERINGATAN TERAKHIR!</strong> Satu pelanggaran lagi akan{' '}
+                      <strong>MENGUNCI UJIAN ANDA OTOMATIS</strong> dan Anda wajib meminta{' '}
+                      <strong>TOKEN BARU</strong> kepada pengawas.
+                    </>
+                  ) : (
+                    <>
+                      Jangan screenshot, keluar layar penuh, atau pindah aplikasi. Pada pelanggaran ke-3, sesi
+                      ujian Anda akan <strong>dikunci otomatis</strong>.
+                    </>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleReturnToFullscreen}
+                  className="w-full min-h-[48px] py-3 px-4 rounded-xl bg-[#0B1F3A] hover:bg-blue-900 active:bg-slate-950 text-white text-sm font-bold transition-colors flex items-center justify-center gap-2"
+                >
+                  <Maximize className="w-4 h-4 shrink-0" />
+                  Kembali ke Layar Penuh & Lanjutkan Ujian
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* CONFIRM COMPLETE MODAL */}
+        {confirmCompleteOpen && !warningModal && (
+          <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white border border-slate-200 rounded-2xl max-w-sm w-full shadow-2xl overflow-hidden">
+              <div className="bg-[#0B1F3A] text-white px-5 py-4">
+                <h2 className="text-base font-bold">Konfirmasi Selesai Ujian</h2>
+                <p className="text-xs text-blue-200 mt-0.5">{exam.nama_ujian}</p>
+              </div>
+              <div className="p-5 space-y-4">
+                <p className="text-sm text-slate-700 leading-relaxed">
+                  Pastikan Anda sudah menekan tombol <strong>Kirim (Submit)</strong> pada lembar soal Google
+                  Form sebelum menyelesaikan sesi ujian ini.
+                </p>
+                <div className="grid grid-cols-2 gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmCompleteOpen(false)}
+                    className="min-h-[46px] px-3 py-2 rounded-xl border border-slate-300 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                  >
+                    Kembali ke Soal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCompleteExam}
+                    className="min-h-[46px] px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+                  >
+                    Ya, Selesai Ujian
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -531,74 +1170,84 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
   }
 
   // =========================================================================
-  // LOCKED SCREEN (3RD VIOLATION)
+  // LOCKED SCREEN (3RD VIOLATION OR PROCTOR FORCE-LOCK — IFRAME UNMOUNTED)
   // =========================================================================
   if (stage === 'LOCKED' && student && exam) {
     return (
-      <div className="min-h-screen bg-[#0B1F3A] flex items-center justify-center p-6">
-        <div className="bg-white rounded-xl max-w-lg w-full border border-slate-200 shadow-2xl overflow-hidden">
-          <div className="bg-red-700 text-white px-6 py-6 flex items-center gap-4">
-            <div className="w-12 h-12 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
-              <Lock className="w-6 h-6" />
+      <div className="exam-shield-root min-h-[100dvh] bg-[#0B1F3A] flex items-center justify-center p-4 sm:p-6">
+        <div className="bg-white rounded-2xl max-w-lg w-full border-2 border-red-500/30 shadow-2xl overflow-hidden">
+          <div className="bg-red-700 text-white px-5 sm:px-6 py-5 sm:py-6 flex items-center gap-4">
+            <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
+              <Lock className="w-7 h-7" />
             </div>
             <div>
-              <h1 className="text-xl font-extrabold tracking-tight">UJIAN TERKUNCI</h1>
-              <p className="text-xs text-red-100 mt-1">
-                Akses halaman soal dihentikan · Token sebelumnya otomatis invalid
+              <div className="text-[11px] font-bold uppercase tracking-wider text-red-100">
+                Pelanggaran {session?.violation_count ?? 3} / 3 · Sesi Dihentikan
+              </div>
+              <h1 className="text-xl sm:text-2xl font-black tracking-tight mt-0.5">UJIAN TERKUNCI</h1>
+              <p className="text-xs text-red-100 mt-0.5">
+                Akses lembar soal ditutup & token sebelumnya otomatis invalid
               </p>
             </div>
           </div>
 
-          <div className="p-6 space-y-5">
-            <div className="space-y-1">
-              <p className="text-base font-semibold text-slate-900">
+          <div className="p-5 sm:p-6 space-y-5">
+            <div className="p-4 rounded-xl bg-red-50 border border-red-200 space-y-1.5">
+              <p className="text-base font-extrabold text-red-900">
                 Silakan hubungi pengawas untuk mendapatkan TOKEN BARU.
               </p>
-              <p className="text-sm text-slate-600">
-                Peserta: <strong className="text-slate-900">{student.nama}</strong> ({student.nis} · {student.kelas}) —{' '}
-                {exam.nama_ujian}.
+              {lockedReasonNotice && (
+                <p className="text-xs text-red-800 font-medium">{lockedReasonNotice}</p>
+              )}
+              <p className="text-xs sm:text-sm text-slate-700 pt-1">
+                Peserta: <strong className="text-slate-900">{student.nama}</strong> ({student.nis} ·{' '}
+                {student.kelas})
+                <br />
+                Ujian: <strong className="text-slate-900">{exam.nama_ujian}</strong> ({exam.mata_pelajaran})
               </p>
             </div>
 
             {unlockReadyHint && (
-              <div className="p-3.5 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-900 font-medium flex items-start gap-2.5">
+              <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 font-semibold flex items-start gap-2.5">
                 <Info className="w-4 h-4 shrink-0 mt-0.5 text-blue-700" />
                 <span>{unlockReadyHint}</span>
               </div>
             )}
 
             <form onSubmit={handleUnlockWithNewToken} className="space-y-3 pt-2 border-t border-slate-100">
-              <label className="block text-xs font-semibold text-slate-700">
-                Masukkan TOKEN BARU dari Pengawas
+              <label htmlFor="unlock-token-input" className="block text-xs font-bold text-slate-800">
+                Masukkan TOKEN BUKA KUNCI dari Pengawas
               </label>
               {unlockError && (
-                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-semibold">
                   {unlockError}
                 </div>
               )}
               <input
+                id="unlock-token-input"
                 type="text"
                 required
+                autoComplete="off"
                 value={unlockCode}
                 onChange={(e) => setUnlockCode(e.target.value.toUpperCase())}
                 placeholder="Contoh: UNLK-XXXXXX"
-                className="w-full px-4 py-3 text-base font-mono tracking-wider uppercase border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                className="w-full min-h-[48px] px-4 py-3 text-base font-mono tracking-wider uppercase border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
               />
               <button
                 type="submit"
                 disabled={unlockSubmitting}
-                className="w-full py-2.5 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-sm font-semibold transition-colors"
+                className="w-full min-h-[48px] py-3 px-4 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-sm font-bold transition-colors"
               >
                 {unlockSubmitting ? 'Memvalidasi Token Baru...' : 'Buka Kunci & Lanjutkan Ujian'}
               </button>
             </form>
 
-            <div className="pt-2 flex justify-between items-center text-xs text-slate-500">
-              <span>Status: TERKUNCI (3/3 Pelanggaran)</span>
+            <div className="pt-2 flex flex-wrap justify-between items-center gap-2 text-xs text-slate-500">
+              <span className="font-semibold text-red-700">Status: TERKUNCI</span>
               <button
                 type="button"
                 onClick={resetToGate}
-                className="text-slate-600 hover:text-slate-900 underline inline-flex items-center gap-1"
+                className="text-slate-600 hover:text-slate-900 underline inline-flex items-center gap-1 min-h-[40px]"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 Kembali ke Gerbang
@@ -615,19 +1264,20 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
   // =========================================================================
   if (stage === 'COMPLETED' && student && exam) {
     return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
-        <div className="bg-white border border-slate-200 rounded-xl max-w-lg w-full p-8 text-center space-y-5">
+      <div className="min-h-[100dvh] bg-slate-50 flex items-center justify-center p-4 sm:p-6">
+        <div className="bg-white border border-slate-200 rounded-2xl max-w-lg w-full p-6 sm:p-8 text-center space-y-5 shadow-xs">
           <div className="w-14 h-14 rounded-full bg-emerald-50 text-emerald-700 mx-auto flex items-center justify-center border border-emerald-200">
             <CheckCircle2 className="w-8 h-8" />
           </div>
           <div className="space-y-1.5">
             <h1 className="text-2xl font-bold text-slate-900">Ujian Selesai</h1>
-            <p className="text-sm text-slate-600">
-              Terima kasih, <strong className="text-slate-900">{student.nama}</strong> ({student.nis}). Sesi ujian Anda
-              pada <strong className="text-slate-900">{exam.nama_ujian}</strong> telah tercatat selesai.
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Terima kasih, <strong className="text-slate-900">{student.nama}</strong> ({student.nis}). Sesi
+              ujian Anda pada <strong className="text-slate-900">{exam.nama_ujian}</strong> telah tercatat
+              selesai.
             </p>
           </div>
-          <div className="py-3 px-4 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 flex items-center justify-center gap-3">
+          <div className="py-3 px-4 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 flex flex-wrap items-center justify-center gap-3">
             <span>Kelas: {student.kelas}</span>
             <span aria-hidden="true">·</span>
             <span>Total Pelanggaran: {session?.violation_count ?? 0}</span>
@@ -635,7 +1285,7 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
           <button
             type="button"
             onClick={resetToGate}
-            className="px-5 py-2.5 rounded-lg bg-[#0B1F3A] hover:bg-blue-900 text-white text-sm font-semibold transition-colors"
+            className="w-full sm:w-auto min-h-[48px] px-6 py-2.5 rounded-xl bg-[#0B1F3A] hover:bg-blue-900 text-white text-sm font-semibold transition-colors"
           >
             Kembali ke Halaman Gerbang Siswa
           </button>
@@ -645,15 +1295,15 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
   }
 
   // =========================================================================
-  // INSTRUCTIONS & FULLSCREEN ACTIVATION STAGE
+  // INSTRUCTIONS & FULLSCREEN LOCK ACTIVATION STAGE
   // =========================================================================
   if (stage === 'INSTRUCTIONS' && student && exam) {
     return (
-      <div className="min-h-screen bg-slate-50 flex flex-col">
-        <header className="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between gap-8">
+      <div className="min-h-[100dvh] bg-slate-50 flex flex-col">
+        <header className="bg-white border-b border-slate-200 px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-4">
           <div className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
             <BrandMark size="xs" />
-            <span className="text-base font-bold tracking-tight text-[#0B1F3A]">
+            <span className="text-sm sm:text-base font-bold tracking-tight text-[#0B1F3A]">
               UJIAN LOCK SMESA
             </span>
           </div>
@@ -663,77 +1313,88 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
           <button
             type="button"
             onClick={resetToGate}
-            className="px-3.5 py-2 text-xs font-medium text-slate-700 hover:text-slate-900 border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            className="min-h-[40px] px-3.5 py-1.5 text-xs font-semibold text-slate-700 hover:text-slate-900 border border-slate-300 rounded-lg transition-colors whitespace-nowrap shrink-0"
           >
             Keluar
           </button>
         </header>
 
-        <main className="flex-1 flex items-center justify-center p-6">
-          <div className="bg-white border border-slate-200 rounded-xl max-w-2xl w-full overflow-hidden">
-            <div className="bg-[#0B1F3A] text-white px-7 py-6 flex items-center gap-4">
+        <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
+          <div className="bg-white border border-slate-200 rounded-2xl max-w-2xl w-full overflow-hidden shadow-xs">
+            <div className="bg-[#0B1F3A] text-white px-5 sm:px-7 py-5 sm:py-6 flex items-center gap-3.5">
               <BrandMark size="md" />
-              <div>
-                <h1 className="text-xl font-bold leading-snug">{exam.nama_ujian}</h1>
+              <div className="min-w-0">
+                <h1 className="text-lg sm:text-xl font-bold leading-snug">{exam.nama_ujian}</h1>
                 <p className="text-xs text-blue-200 mt-1">
                   {exam.mata_pelajaran} · {exam.kelas} · Durasi {exam.durasi} Menit
                 </p>
               </div>
             </div>
 
-            <div className="p-7 space-y-6">
+            <div className="p-5 sm:p-7 space-y-5">
               {error && (
-                <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 font-medium">
+                <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-semibold">
                   {error}
                 </div>
               )}
 
-              <div className="space-y-3">
-                <h2 className="text-sm font-bold text-slate-900">Petunjuk & Tata Tertib Ujian Online</h2>
-                <ol className="space-y-2.5 text-sm text-slate-700 list-decimal pl-5">
+              {/* Clear 3-Item Security Protection Summary */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <div className="font-bold text-[#0B1F3A]">Layar Penuh Terkunci</div>
+                  <div className="text-slate-600 mt-0.5">
+                    Anti-pindah tab, anti split-screen, & anti tombol kembali.
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <div className="font-bold text-[#0B1F3A]">Proteksi Anti-Screenshot</div>
+                  <div className="text-slate-600 mt-0.5">
+                    Tirai pengaman instan, blokir cetak, & watermark NIS/Nama.
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                  <div className="font-bold text-[#0B1F3A]">1 Perangkat Realtime</div>
+                  <div className="text-slate-600 mt-0.5">
+                    Tautan soal disembunyikan & dipantau langsung pengawas.
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2.5">
+                <h2 className="text-sm font-bold text-slate-900">Tata Tertib Singkat Peserta</h2>
+                <ol className="space-y-2 text-xs sm:text-sm text-slate-700 list-decimal pl-5 leading-relaxed">
                   <li>
-                    Klik tombol <strong>AKTIFKAN FULLSCREEN</strong> untuk membuka lembar soal Google Form dalam layar
-                    penuh.
+                    Tekan <strong>KUNCI LAYAR & MULAI UJIAN</strong> untuk membuka lembar soal dalam mode
+                    terkunci (mendukung HP Android, iOS, Tablet, Chromebook, dan Komputer).
                   </li>
                   <li>
-                    Selama ujian berlangsung, dilarang berpindah tab browser, mengecilkan jendela, atau keluar dari mode
-                    Fullscreen.
+                    Dilarang mengambil <strong>screenshot / cetak layar</strong>, menyalin soal, membuka
+                    split-screen, menekan tombol Home, atau berpindah ke aplikasi/tab lain.
                   </li>
                   <li>
-                    Pelanggaran ke-1 dan ke-2 akan memunculkan peringatan resmi dan dicatat langsung pada dashboard
-                    pengawas.
+                    Pelanggaran ke-1 & ke-2 langsung menyembunyikan layar soal dan menampilkan{' '}
+                    <strong>Peringatan Resmi</strong>. Pelanggaran ke-3 <strong>mengunci ujian otomatis</strong>{' '}
+                    (wajib minta <strong>TOKEN BARU</strong> ke pengawas).
                   </li>
                   <li>
-                    Pelanggaran ke-3 akan <strong>mengunci sesi ujian secara otomatis</strong> dan membatalkan token
-                    aktif Anda. Anda wajib melapor kepada pengawas untuk memperoleh <strong>TOKEN BARU</strong>.
-                  </li>
-                  <li>
-                    Pastikan Anda telah menekan tombol <strong>Kirim (Submit)</strong> di dalam Google Form sebelum
-                    menekan tombol <strong>Selesai Ujian</strong>.
+                    Pastikan sudah menekan tombol <strong>Kirim (Submit)</strong> di dalam formulir soal sebelum
+                    menekan tombol <strong>Selesai</strong>.
                   </li>
                 </ol>
               </div>
 
-              <div className="p-4 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600 leading-relaxed flex items-start gap-2.5">
-                <ShieldAlert className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
-                <span>
-                  Catatan Transparansi: Sistem monitoring berbasis browser ini mencatat event yang tersedia melalui API
-                  browser (keluar layar penuh, perpindahan tab, kehilangan fokus jendela, dan sambung ulang sesi) untuk
-                  membantu pengawas menjaga ketertiban ujian.
-                </span>
-              </div>
-
-              <div className="pt-2 flex flex-col sm:flex-row items-center justify-between gap-4 border-t border-slate-100">
+              <div className="pt-3 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 border-t border-slate-100">
                 <div className="text-xs text-slate-500">
-                  Peserta terverifikasi: <strong className="text-slate-900">{student.nama}</strong> ({student.nis})
+                  Peserta: <strong className="text-slate-900">{student.nama}</strong> ({student.nis} ·{' '}
+                  {student.kelas})
                 </div>
                 <button
                   type="button"
                   onClick={handleActivateFullscreen}
-                  className="w-full sm:w-auto px-6 py-3 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold transition-colors flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
+                  className="w-full sm:w-auto min-h-[48px] px-6 py-3 rounded-xl bg-blue-700 hover:bg-blue-800 active:bg-blue-900 text-white text-sm font-bold transition-colors flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
                 >
                   <Maximize className="w-4 h-4" />
-                  AKTIFKAN FULLSCREEN
+                  KUNCI LAYAR & MULAI UJIAN
                 </button>
               </div>
             </div>
@@ -744,20 +1405,20 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
   }
 
   // =========================================================================
-  // DEFAULT STAGE: STUDENT EXAM GATE (PORTAL SISWA)
+  // DEFAULT STAGE: STUDENT EXAM GATE (MOBILE-FIRST + EASY 3-STEP UX)
   // =========================================================================
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col">
-      {/* Strict 3-Zone Top Bar Contract */}
+    <div className="min-h-[100dvh] bg-slate-50 flex flex-col">
+      {/* Clean 3-Zone Responsive Top Bar */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
-        <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-14 sm:h-16 flex items-center justify-between gap-3 sm:gap-8">
           <a
             href="#gerbang"
             onClick={(e) => {
               e.preventDefault();
               setShowGuide(false);
             }}
-            className="flex items-center gap-2.5 text-base font-extrabold tracking-tight text-[#0B1F3A] whitespace-nowrap shrink-0"
+            className="flex items-center gap-2 sm:gap-2.5 text-sm sm:text-base font-extrabold tracking-tight text-[#0B1F3A] whitespace-nowrap shrink-0"
           >
             <BrandMark size="xs" />
             <span>UJIAN LOCK SMESA</span>
@@ -784,135 +1445,137 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
             </button>
           </nav>
 
-          <div className="shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowGuide((prev) => !prev)}
+              className="md:hidden min-h-[40px] px-3 py-1.5 text-xs font-semibold text-slate-700 border border-slate-300 rounded-lg whitespace-nowrap"
+            >
+              {showGuide ? 'Gerbang' : 'Panduan'}
+            </button>
             <button
               type="button"
               onClick={onOpenStaffLogin}
-              className="px-4 py-2 text-xs font-semibold text-white bg-[#0B1F3A] hover:bg-blue-900 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              className="min-h-[40px] px-3.5 sm:px-4 py-2 text-xs font-semibold text-white bg-[#0B1F3A] hover:bg-blue-900 rounded-lg transition-colors whitespace-nowrap shrink-0"
             >
-              Masuk Pengawas / Admin
+              Portal Pengawas
             </button>
           </div>
         </div>
       </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto px-6 py-10">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-5 sm:py-10">
         {showGuide ? (
-          <div className="max-w-3xl mx-auto bg-white border border-slate-200 rounded-xl p-8 space-y-6">
+          <div className="max-w-3xl mx-auto bg-white border border-slate-200 rounded-2xl p-5 sm:p-8 space-y-6">
             <div className="space-y-1">
-              <h1 className="text-2xl font-bold text-[#0B1F3A]">Panduan Penggunaan untuk Siswa</h1>
-              <p className="text-sm text-slate-600">
+              <h1 className="text-xl sm:text-2xl font-bold text-[#0B1F3A]">
+                Panduan Mudah Mengikuti Ujian
+              </h1>
+              <p className="text-xs sm:text-sm text-slate-600">
                 SMK Negeri 1 Jember — Ujian Tertib · Data Terpantau · Integritas Terjaga
               </p>
             </div>
             <div className="space-y-4 text-sm text-slate-700 leading-relaxed">
               <p>
-                <strong>1. Persiapan Masuk:</strong> Siapkan Nomor Induk Siswa (NIS) dan Token Ujian yang dibagikan oleh
-                pengawas ruang. Satu token hanya berlaku untuk satu peserta dan memiliki masa berlaku terbatas.
+                <strong>1. Isi NIS & Token:</strong> Masukkan Nomor Induk Siswa (NIS) dan Token Ujian dari
+                pengawas. Jika ada lebih dari satu ujian aktif, pilih mata pelajaran yang sesuai.
               </p>
               <p>
-                <strong>2. Validasi & Fullscreen:</strong> Masukkan NIS dan Token pada halaman Gerbang Siswa, lalu tekan{' '}
-                <strong>MULAI UJIAN</strong>. Baca tata tertib dan tekan <strong>AKTIFKAN FULLSCREEN</strong> untuk
-                membuka halaman soal Google Form.
+                <strong>2. Kunci Layar Penuh:</strong> Tekan <strong>KUNCI LAYAR & MULAI UJIAN</strong>.
+                Tampilan otomatis menyesuaikan layar HP, Tablet, Chromebook, maupun Komputer tanpa link keluar.
               </p>
               <p>
-                <strong>3. Aturan Ketertiban:</strong> Tetap berada di halaman ujian selama mengerjakan. Keluar dari mode
-                layar penuh atau berpindah tab akan tercatat otomatis sebagai pelanggaran (Peringatan 1, Peringatan 2,
-                dan Kunci Sesi pada pelanggaran ke-3).
+                <strong>3. Fokus & Bebas Kecurangan:</strong> Jangan mengambil screenshot, menyalin teks,
+                membuka split-screen, atau berpindah aplikasi. Setiap percobaan kecurangan langsung tercatat
+                dengan watermark identitas siswa dan peringatan tegas.
               </p>
               <p>
-                <strong>4. Jika Sesi Terkunci:</strong> Angkat tangan dan lapor kepada pengawas ruang. Pengawas akan
-                memeriksa log dan menerbitkan <strong>TOKEN BARU</strong> khusus atas nama Anda untuk melanjutkan ujian.
+                <strong>4. Jika Sesi Terkunci:</strong> Segera lapor ke pengawas ruang untuk menerima{' '}
+                <strong>TOKEN BUKA KUNCI</strong>, lalu masukkan langsung pada layar terkunci untuk melanjutkan.
               </p>
             </div>
             <button
               type="button"
               onClick={() => setShowGuide(false)}
-              className="px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold transition-colors"
+              className="w-full sm:w-auto min-h-[48px] px-5 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-semibold transition-colors"
             >
               Kembali ke Gerbang Ujian
             </button>
           </div>
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-            {/* Left Column: School Institutional Context & Active Schedule */}
-            <div className="lg:col-span-7 flex flex-col justify-between bg-[#0B1F3A] text-white rounded-xl p-8 lg:p-10">
-              <div className="space-y-6">
-                <div className="flex items-center gap-4">
-                  <BrandMark size="lg" />
-                  <div>
-                    <div className="text-xs font-semibold tracking-wide text-blue-300">
-                      SMK NEGERI 1 JEMBER
-                    </div>
-                    <h1 className="text-2xl lg:text-3xl font-extrabold tracking-tight text-white mt-0.5">
-                      UJIAN LOCK SMESA
-                    </h1>
-                    <p className="text-xs text-blue-200 mt-1">
-                      Secure Online Examination · Ujian Tertib · Data Terpantau · Integritas Terjaga
-                    </p>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-8 items-stretch">
+            {/* Student Gate Form — FIRST on Mobile HP (order-1), Right Column on Desktop (lg:order-2) */}
+            <div
+              ref={gateFormRef}
+              className="order-1 lg:order-2 lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 sm:p-8 flex flex-col justify-center shadow-xs"
+            >
+              <div className="flex items-center gap-3 lg:hidden pb-4 mb-4 border-b border-slate-100">
+                <BrandMark size="sm" />
+                <div>
+                  <div className="text-[11px] font-bold text-blue-700 tracking-wide">
+                    SMK Negeri 1 Jember
                   </div>
-                </div>
-
-                <p className="text-sm text-blue-100 leading-relaxed max-w-xl">
-                  Gerbang resmi ujian daring berbasis Google Form dengan validasi token tunggal, aktivasi layar penuh,
-                  serta pemantauan aktivitas peserta secara langsung oleh pengawas ruang.
-                </p>
-
-                {/* Active Exams List */}
-                <div className="pt-4 border-t border-white/15 space-y-3">
-                  <h2 className="text-xs font-semibold text-blue-200">
-                    Jadwal Ujian Hari Ini
-                  </h2>
-                  {publicExams.length === 0 ? (
-                    <p className="text-sm text-blue-200/80">Belum ada ujian aktif yang dijadwalkan saat ini.</p>
-                  ) : (
-                    <div className="divide-y divide-white/10">
-                      {publicExams.map((ex) => (
-                        <div key={ex.id} className="py-3 flex items-center justify-between gap-4">
-                          <div className="min-w-0">
-                            <div className="text-sm font-semibold text-white truncate">{ex.nama_ujian}</div>
-                            <div className="text-xs text-blue-200 mt-0.5">
-                              {ex.kelas} · {ex.jam_mulai}–{ex.jam_selesai} WIB · {ex.durasi} menit
-                            </div>
-                          </div>
-                          <span
-                            className={`text-xs font-semibold shrink-0 ${
-                              ex.status === 'AKTIF' ? 'text-emerald-300' : 'text-blue-200'
-                            }`}
-                          >
-                            {ex.status === 'AKTIF' ? 'Dibuka' : 'Terjadwal'}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                  <div className="text-base font-extrabold text-[#0B1F3A]">UJIAN LOCK SMESA</div>
                 </div>
               </div>
 
-              <div className="pt-6 mt-6 border-t border-white/15 text-xs text-blue-200/90 flex items-center gap-2">
-                <ShieldCheck className="w-4 h-4 text-blue-300 shrink-0" />
-                <span>
-                  Pemantauan mencatat event browser (layar penuh, pindah tab, fokus jendela) secara server-side.
-                </span>
+              {/* Quick 3-Step Flow Hint */}
+              <div className="flex items-center gap-2 text-[11px] font-medium text-slate-500 mb-3">
+                <span className="font-bold text-[#1D4ED8]">1. NIS & Token</span>
+                <span aria-hidden="true">→</span>
+                <span>2. Kunci Layar</span>
+                <span aria-hidden="true">→</span>
+                <span>3. Kerjakan Soal</span>
               </div>
-            </div>
 
-            {/* Right Column: Student Gate Form */}
-            <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-8 flex flex-col justify-center">
-              <div className="space-y-1 mb-6">
-                <h2 className="text-xl font-bold text-slate-900">Masuk Ruang Ujian</h2>
-                <p className="text-sm text-slate-600">
-                  Masukkan NIS dan Token Ujian yang diberikan oleh pengawas.
+              <div className="space-y-1 mb-5">
+                <h2 className="text-lg sm:text-xl font-bold text-slate-900">Masuk Ruang Ujian</h2>
+                <p className="text-xs sm:text-sm text-slate-600">
+                  Masukkan NIS dan Token dari pengawas untuk mulai ujian.
                 </p>
               </div>
 
               {error && (
-                <div className="mb-5 p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 font-medium leading-relaxed">
+                <div className="mb-4 p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-semibold leading-relaxed">
                   {error}
                 </div>
               )}
 
               <form onSubmit={handleValidateToken} className="space-y-4">
+                {activePublicExams.length === 1 && (
+                  <div className="p-3 rounded-xl bg-blue-50/70 border border-blue-200 text-xs">
+                    <div className="font-bold text-[#0B1F3A]">{activePublicExams[0].nama_ujian}</div>
+                    <div className="text-slate-600 mt-0.5">
+                      {activePublicExams[0].mata_pelajaran} · {activePublicExams[0].kelas} ·{' '}
+                      {activePublicExams[0].durasi} menit
+                    </div>
+                  </div>
+                )}
+
+                {activePublicExams.length > 1 && (
+                  <div>
+                    <label
+                      htmlFor="student-exam-select"
+                      className="block text-xs font-semibold text-slate-700 mb-1.5"
+                    >
+                      Pilih Ujian / Mata Pelajaran Aktif
+                    </label>
+                    <select
+                      id="student-exam-select"
+                      value={selectedExamId}
+                      onChange={(e) => setSelectedExamId(e.target.value)}
+                      className="w-full min-h-[48px] px-3.5 py-2.5 text-base sm:text-sm bg-white border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                    >
+                      <option value="">Otomatis sesuai token / kelas</option>
+                      {activePublicExams.map((ex) => (
+                        <option key={ex.id} value={ex.id}>
+                          {ex.mata_pelajaran} — {ex.nama_ujian} ({ex.kelas})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
                 <div>
                   <label htmlFor="student-nis" className="block text-xs font-semibold text-slate-700 mb-1.5">
                     Nomor Induk Siswa (NIS)
@@ -920,50 +1583,148 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
                   <input
                     id="student-nis"
                     type="text"
+                    inputMode="numeric"
+                    autoComplete="username"
                     required
                     value={nis}
                     onChange={(e) => setNis(e.target.value)}
                     placeholder="Contoh: 2024001"
-                    className="w-full px-4 py-2.5 text-sm font-mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                    className="w-full min-h-[48px] px-4 py-3 text-base sm:text-sm font-mono border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
                   />
                 </div>
 
                 <div>
-                  <label htmlFor="student-token" className="block text-xs font-semibold text-slate-700 mb-1.5">
-                    Token Ujian
+                  <label
+                    htmlFor="student-token"
+                    className="block text-xs font-semibold text-slate-700 mb-1.5"
+                  >
+                    Token Ujian / Token Buka Kunci
                   </label>
                   <input
                     id="student-token"
                     type="text"
+                    autoComplete="off"
                     required
                     value={tokenCode}
                     onChange={(e) => setTokenCode(e.target.value.toUpperCase())}
-                    placeholder="Contoh: SMS-RPL201"
-                    className="w-full px-4 py-2.5 text-sm font-mono uppercase tracking-wider border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
+                    placeholder="Contoh: SMS-RPL201 / ALL-XXXXXX"
+                    className="w-full min-h-[48px] px-4 py-3 text-base sm:text-sm font-mono uppercase tracking-wider border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
                   />
                 </div>
 
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="w-full py-3 px-4 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-sm font-semibold transition-colors flex items-center justify-center gap-2"
+                  className="w-full min-h-[50px] py-3 px-4 rounded-xl bg-blue-700 hover:bg-blue-800 active:bg-blue-900 disabled:opacity-50 text-white text-sm font-bold transition-colors flex items-center justify-center gap-2"
                 >
                   <span>{submitting ? 'Memvalidasi Token...' : 'MULAI UJIAN'}</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
               </form>
 
-              <div className="mt-6 pt-5 border-t border-slate-100 space-y-1.5 text-xs text-slate-500">
-                <p>Data uji coba siap pakai: NIS <code className="font-mono text-slate-700">2024001</code> · Token <code className="font-mono text-slate-700">SMS-RPL201</code></p>
-                <p>Token unik diverifikasi di server dan tidak dapat dipakai oleh dua peserta.</p>
+              <div className="mt-5 pt-4 border-t border-slate-100 space-y-1.5 text-xs text-slate-500">
+                <p className="inline-flex items-center gap-1.5 text-slate-600 font-medium">
+                  <Smartphone className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+                  <span>Responsif di HP Android/iOS, Tablet, Chromebook, & PC</span>
+                </p>
+                <p>Dilengkapi kunci layar penuh, proteksi anti-screenshot, & verifikasi token server.</p>
+              </div>
+            </div>
+
+            {/* Institutional Context & Schedule — SECOND on Mobile (order-2), Left Column on Desktop (lg:order-1) */}
+            <div className="order-2 lg:order-1 lg:col-span-7 flex flex-col justify-between bg-[#0B1F3A] text-white rounded-2xl p-6 sm:p-8 lg:p-10">
+              <div className="space-y-5 sm:space-y-6">
+                <div className="hidden lg:flex items-center gap-4">
+                  <BrandMark size="lg" />
+                  <div>
+                    <div className="text-xs font-semibold tracking-wide text-blue-300">
+                      SMK Negeri 1 Jember
+                    </div>
+                    <h1 className="text-2xl lg:text-3xl font-extrabold tracking-tight text-white mt-0.5">
+                      UJIAN LOCK SMESA
+                    </h1>
+                    <p className="text-xs text-blue-200 mt-1">
+                      Ujian Tertib · Data Terpantau · Integritas Terjaga
+                    </p>
+                  </div>
+                </div>
+
+                <p className="text-xs sm:text-sm text-blue-100 leading-relaxed max-w-xl">
+                  Portal ujian daring resmi SMK Negeri 1 Jember dengan layar penuh terkunci, proteksi
+                  anti-screenshot dan watermark identitas, blokir salin/split-screen/tab ganda, serta
+                  pengawasan realtime.
+                </p>
+
+                {/* Active Exams Schedule — tap any active exam to pre-select */}
+                <div className="pt-4 border-t border-white/15 space-y-3">
+                  <h2 className="text-xs font-semibold text-blue-200">Jadwal Ujian Hari Ini</h2>
+                  {publicExams.length === 0 ? (
+                    <p className="text-sm text-blue-200/80">
+                      Belum ada ujian aktif yang dijadwalkan saat ini.
+                    </p>
+                  ) : (
+                    <div className="divide-y divide-white/10">
+                      {publicExams.map((ex) => {
+                        const isActive = ex.status === 'AKTIF';
+                        const isPicked = selectedExamId === ex.id;
+                        return (
+                          <div
+                            key={ex.id}
+                            className="py-3 flex items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-sm font-semibold text-white truncate">
+                                {ex.nama_ujian}
+                              </div>
+                              <div className="text-xs text-blue-200 mt-0.5">
+                                {ex.mata_pelajaran} · {ex.kelas} · {ex.jam_mulai}–{ex.jam_selesai} WIB ·{' '}
+                                {ex.durasi} menit
+                              </div>
+                            </div>
+                            {isActive && activePublicExams.length > 1 ? (
+                              <button
+                                type="button"
+                                onClick={() => handleQuickSelectExam(ex.id)}
+                                className={`min-h-[36px] px-3 py-1 rounded-lg text-xs font-semibold shrink-0 transition-colors ${
+                                  isPicked
+                                    ? 'bg-emerald-500 text-white'
+                                    : 'bg-white/10 hover:bg-white/20 text-emerald-300'
+                                }`}
+                              >
+                                {isPicked ? 'Dipilih' : 'Pilih'}
+                              </button>
+                            ) : (
+                              <span
+                                className={`text-xs font-semibold shrink-0 ${
+                                  isActive ? 'text-emerald-300' : 'text-blue-200'
+                                }`}
+                              >
+                                {isActive ? 'Dibuka' : 'Terjadwal'}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="pt-5 mt-5 border-t border-white/15 text-xs text-blue-200/90 flex items-start gap-2 leading-relaxed">
+                <ShieldCheck className="w-4 h-4 text-blue-300 shrink-0 mt-0.5" />
+                <span>
+                  Layar otomatis terkunci selama ujian. Pelanggaran (screenshot, split-screen, salin teks, pindah
+                  tab/aplikasi, keluar fullscreen) tercatat realtime di server dan dapat dikunci langsung oleh
+                  pengawas.
+                </span>
               </div>
             </div>
           </div>
         )}
       </main>
 
-      <footer className="border-t border-slate-200 bg-white py-4 px-6">
-        <div className="max-w-6xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
+      <footer className="border-t border-slate-200 bg-white py-4 px-4 sm:px-6 pb-[max(1rem,env(safe-area-inset-bottom))]">
+        <div className="max-w-6xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-1.5 text-xs text-slate-500 text-center sm:text-left">
           <span>© {new Date().getFullYear()} SMK Negeri 1 Jember — UJIAN LOCK SMESA</span>
           <span>Ujian Tertib · Data Terpantau · Integritas Terjaga</span>
         </div>
