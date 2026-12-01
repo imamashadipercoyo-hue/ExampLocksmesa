@@ -1426,14 +1426,19 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
               </p>
             </div>
 
-            <div className="p-4 rounded-xl bg-blue-50 border border-blue-200 text-xs text-blue-900 leading-relaxed space-y-1.5">
-              <div className="font-bold flex items-center gap-2 text-blue-950">
-                <Info className="w-4 h-4 shrink-0 text-blue-700" />
-                <span>Tidak Perlu Memasukkan Token Baru</span>
+            <div className="p-4 rounded-xl bg-amber-50 border border-amber-300 text-xs sm:text-sm text-amber-950 leading-relaxed space-y-2">
+              <div className="font-extrabold flex items-center gap-2 text-red-800 uppercase tracking-wide text-xs">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-red-700" />
+                <span>Peringatan</span>
               </div>
-              <p>
-                Begitu pengawas atau admin menekan tombol <strong>Buka Kunci</strong> pada menu Detail Peserta,
-                layar ini akan terbuka secara otomatis agar Anda dapat langsung melanjutkan ujian.
+              <p className="font-medium text-slate-900">
+                Anda telah melakukan pelanggaran/ketidak jujuran/tidak percaya diri dengan kemampuan pribadi Anda
+                sehingga terindikasi melakukan kecurangan saat ujian.
+              </p>
+              <p className="text-slate-800">
+                Minta kepada petugas untuk membuka kunci sehingga dapat melanjutkan ujian kembali dan berjanjilah
+                tidak melakukan kecurangan lagi, jika tetap maka{' '}
+                <strong className="text-red-700">nilai otomatis 0</strong>.
               </p>
             </div>
 
