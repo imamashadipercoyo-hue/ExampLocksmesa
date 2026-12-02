@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Lock, ShieldAlert, Unlock, X } from 'lucide-react';
+import { CheckCircle2, Lock, RotateCcw, ShieldAlert, Unlock, X } from 'lucide-react';
 import { ApiError, apiRequest, formatDateTime, formatTime } from '../lib/api';
 import type { ActivityLog, Exam, ExamSession, Student, TokenRecord, Violation } from '../types';
 import { formatViolationLabel, SessionStatusText, TokenStatusText } from './StatusIndicator';
@@ -34,6 +34,12 @@ export function SessionDetailModal({
   const [locking, setLocking] = useState(false);
   const [lockReason, setLockReason] = useState('');
 
+  // Reset Ujian (Remidi) state
+  const [resetReason, setResetReason] = useState('');
+  const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [resetSuccess, setResetSuccess] = useState(false);
+
   const fetchDetail = async (id: string) => {
     setLoading(true);
     setError('');
@@ -53,9 +59,15 @@ export function SessionDetailModal({
     if (!sessionId) {
       setDetail(null);
       setUnlockedSuccess(false);
+      setResetSuccess(false);
+      setConfirmResetOpen(false);
+      setResetReason('');
       return;
     }
     setUnlockedSuccess(false);
+    setResetSuccess(false);
+    setConfirmResetOpen(false);
+    setResetReason('');
     void fetchDetail(sessionId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
@@ -67,6 +79,7 @@ export function SessionDetailModal({
     setUnlocking(true);
     setError('');
     setUnlockedSuccess(false);
+    setResetSuccess(false);
     try {
       await apiRequest<{ session: ExamSession; unlocked: boolean }>(
         `/api/sessions/${sessionId}/unlock`,
@@ -93,6 +106,7 @@ export function SessionDetailModal({
     setLocking(true);
     setError('');
     setUnlockedSuccess(false);
+    setResetSuccess(false);
     try {
       await apiRequest<{ session: ExamSession }>(`/api/sessions/${sessionId}/force-lock`, {
         method: 'POST',
@@ -112,15 +126,47 @@ export function SessionDetailModal({
     }
   }
 
+  async function handleResetExam() {
+    if (!sessionId) return;
+    setResetting(true);
+    setError('');
+    setUnlockedSuccess(false);
+    setResetSuccess(false);
+    try {
+      await apiRequest<{ session: ExamSession; reset: boolean }>(
+        `/api/sessions/${sessionId}/reset`,
+        {
+          method: 'POST',
+          token: authToken,
+          body: { reason: resetReason.trim() || undefined },
+        }
+      );
+      setConfirmResetOpen(false);
+      setResetReason('');
+      setResetSuccess(true);
+      onNotify(
+        'success',
+        `Ujian ${detail?.student?.nama || 'peserta'} berhasil direset untuk REMIDI. Siswa kini dapat masuk dan mengerjakan ulang.`
+      );
+      await fetchDetail(sessionId);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Gagal mereset ujian peserta.');
+    } finally {
+      setResetting(false);
+    }
+  }
+
+  const isCompleted = detail?.session.status === 'COMPLETED';
+
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-4">
       <div className="bg-white border border-slate-200 rounded-xl max-w-3xl w-full max-h-[92vh] flex flex-col shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="bg-[#0B1F3A] text-white px-5 sm:px-6 py-4 flex items-center justify-between gap-4 shrink-0">
           <div>
-            <h2 className="text-base font-bold">Detail Peserta & Buka Kunci Ujian</h2>
+            <h2 className="text-base font-bold">Detail Peserta, Buka Kunci & Reset Remidi</h2>
             <p className="text-xs text-blue-200 mt-0.5">
-              Pemeriksaan log pelanggaran serta buka kunci langsung agar siswa dapat melanjutkan ujian
+              Pemeriksaan pelanggaran, buka kunci langsung, atau reset ujian agar siswa dapat mengulangi untuk remidi
             </p>
           </div>
           <button
@@ -168,6 +214,13 @@ export function SessionDetailModal({
                     <strong className="font-mono text-slate-900">{detail.session.violation_count}/3</strong> ·
                     Buka Kunci:{' '}
                     <strong className="font-mono text-slate-900">{detail.session.unlocked_count}x</strong>
+                    {(detail.session.remidi_count || 0) > 0 && (
+                      <>
+                        {' '}
+                        · Remidi:{' '}
+                        <strong className="font-mono text-blue-700">{detail.session.remidi_count}x</strong>
+                      </>
+                    )}
                   </div>
                   <div className="text-xs text-slate-500 font-mono tabular-nums">
                     Mulai: {formatTime(detail.session.started_at)}
@@ -192,6 +245,106 @@ export function SessionDetailModal({
                 </div>
               )}
 
+              {/* Reset Exam (Remidi) Success Callout */}
+              {resetSuccess && (
+                <div className="p-4 rounded-xl bg-blue-50 border border-blue-300 flex items-start gap-3">
+                  <CheckCircle2 className="w-5 h-5 text-blue-700 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <div className="text-sm font-bold text-blue-950">
+                      Ujian Berhasil Direset untuk Remidi (#{detail.session.remidi_count || 1})
+                    </div>
+                    <p className="text-xs text-blue-900 leading-relaxed">
+                      Status ujian <strong>{detail.student?.nama}</strong> kini kembali ke{' '}
+                      <strong>Belum Mulai</strong> dengan pelanggaran <strong>0/3</strong>. Siswa dapat langsung
+                      masuk kembali melalui Gerbang Siswa menggunakan NIS &amp; token ujian aktif untuk mengerjakan
+                      ulang.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* Reset Ujian (Remidi) Box — highlighted prominently when COMPLETED, also available for full retake */}
+              <div
+                className={`p-4 rounded-xl border space-y-3 ${
+                  isCompleted
+                    ? 'bg-blue-50/80 border-blue-300'
+                    : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-start justify-between gap-4">
+                  <div className="space-y-1 flex-1">
+                    <div className="text-sm font-bold text-[#0B1F3A] flex items-center gap-2">
+                      <RotateCcw className="w-4 h-4 text-blue-700" />
+                      Reset Ujian (Izinkan Mengulangi / Remidi)
+                    </div>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      {isCompleted
+                        ? 'Siswa ini sudah berstatus Selesai. Tekan Reset Ujian agar siswa dapat masuk kembali dan mengulangi ujian untuk perbaikan nilai (Remidi).'
+                        : 'Reset penuh sesi ujian peserta kembali ke status Belum Mulai (pelanggaran 0/3) agar siswa dapat memulai ulang ujian dari awal untuk remidi.'}
+                    </p>
+                  </div>
+
+                  {!confirmResetOpen && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmResetOpen(true)}
+                      disabled={resetting}
+                      className={`min-h-[44px] px-4 py-2.5 rounded-lg text-xs font-bold transition-colors whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-2 shadow-xs ${
+                        isCompleted
+                          ? 'bg-blue-700 hover:bg-blue-800 text-white'
+                          : 'bg-white hover:bg-slate-100 text-[#0B1F3A] border border-slate-300'
+                      }`}
+                    >
+                      <RotateCcw className="w-4 h-4" />
+                      RESET UJIAN (REMIDI)
+                    </button>
+                  )}
+                </div>
+
+                {confirmResetOpen && (
+                  <div className="pt-3 border-t border-blue-200/80 space-y-3">
+                    <div>
+                      <label
+                        htmlFor="reset-remidi-reason"
+                        className="block text-[11px] font-semibold text-slate-700 mb-1"
+                      >
+                        Catatan Remidi / Alasan Reset (Opsional)
+                      </label>
+                      <input
+                        id="reset-remidi-reason"
+                        type="text"
+                        value={resetReason}
+                        onChange={(e) => setResetReason(e.target.value)}
+                        placeholder="Contoh: Remidi Nilai di Bawah KKM / Ujian Ulang"
+                        className="w-full px-3 py-2 text-xs bg-white border border-blue-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmResetOpen(false);
+                          setResetReason('');
+                        }}
+                        disabled={resetting}
+                        className="min-h-[40px] px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors"
+                      >
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleResetExam}
+                        disabled={resetting}
+                        className="min-h-[40px] px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-xs font-bold transition-colors inline-flex items-center gap-1.5"
+                      >
+                        <RotateCcw className={`w-3.5 h-3.5 ${resetting ? 'animate-spin' : ''}`} />
+                        {resetting ? 'Mereset Ujian...' : 'Konfirmasi Reset & Izinkan Remidi'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
               {/* Direct 1-Click Unlock Action Box */}
               {detail.session.status !== 'COMPLETED' && (
                 <div
@@ -208,7 +361,7 @@ export function SessionDetailModal({
                       ) : (
                         <Unlock className="w-4 h-4 text-emerald-700" />
                       )}
-                      Buka Kunci & Izinkan Lanjutkan Ujian (Tanpa Token Baru)
+                      Buka Kunci &amp; Izinkan Lanjutkan Ujian (Tanpa Token Baru)
                     </div>
                     <p className="text-xs text-slate-600 leading-relaxed">
                       Cukup tekan tombol <strong>Buka Kunci</strong>. Sesi siswa langsung terbuka secara

@@ -908,6 +908,105 @@ async function createAppServer() {
     res.json({ session: { ...session }, unlocked: true });
   });
 
+  app.post('/api/sessions/:sessionId/reset', requireStaff(['ADMIN', 'PENGAWAS']), (req: AuthRequest, res) => {
+    const state = store.getState();
+    const existing = state.exam_sessions.find((s) => s.session_id === req.params.sessionId);
+    if (!existing) return res.status(404).json({ error: 'Sesi peserta tidak ditemukan.' });
+
+    const student = state.students.find((s) => s.id === existing.student_id);
+    if (
+      req.staff?.role === 'PENGAWAS' &&
+      req.staff.assigned_classes.length > 0 &&
+      student &&
+      !req.staff.assigned_classes.includes(student.kelas)
+    ) {
+      return res.status(403).json({ error: 'Anda tidak berwenang mereset ujian peserta di luar kelas pengawasan.' });
+    }
+
+    try {
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+      const result = store.resetSessionForRemidi(existing.session_id, req.staff!, reason);
+
+      notifyStudentSession(existing.session_id, {
+        type: 'student:session_reset',
+        session: result.session,
+        message: `Ujian Anda pada ${result.examName} telah direset oleh ${req.staff!.full_name} untuk REMIDI. Silakan masuk kembali dengan NIS & token untuk mengerjakan ulang.`,
+      });
+
+      broadcastDashboardUpdate('session:reset', {
+        severity: 'info',
+        message: `${req.staff!.full_name} mereset ujian ${result.studentName} untuk REMIDI.`,
+      });
+
+      res.json({ session: result.session, reset: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal mereset sesi ujian peserta.' });
+    }
+  });
+
+  app.post('/api/sessions/reset-bulk', requireStaff(['ADMIN', 'PENGAWAS']), (req: AuthRequest, res) => {
+    const { session_ids, reason } = req.body ?? {};
+    if (!Array.isArray(session_ids) || session_ids.length === 0) {
+      return res.status(400).json({ error: 'Pilih minimal satu sesi peserta untuk direset.' });
+    }
+
+    const state = store.getState();
+    const uniqueIds = Array.from(new Set(session_ids.map((id) => String(id).trim()).filter(Boolean))).slice(0, 200);
+    const resetSessions: Array<{ session_id: string; studentName: string; examName: string }> = [];
+    let skipped = 0;
+
+    for (const sid of uniqueIds) {
+      const existing = state.exam_sessions.find((s) => s.session_id === sid);
+      if (!existing) {
+        skipped += 1;
+        continue;
+      }
+      const student = state.students.find((s) => s.id === existing.student_id);
+      if (
+        req.staff?.role === 'PENGAWAS' &&
+        req.staff.assigned_classes.length > 0 &&
+        student &&
+        !req.staff.assigned_classes.includes(student.kelas)
+      ) {
+        skipped += 1;
+        continue;
+      }
+
+      try {
+        const result = store.resetSessionForRemidi(
+          existing.session_id,
+          req.staff!,
+          typeof reason === 'string' ? reason : undefined,
+          false
+        );
+        resetSessions.push({
+          session_id: result.session.session_id,
+          studentName: result.studentName,
+          examName: result.examName,
+        });
+        notifyStudentSession(existing.session_id, {
+          type: 'student:session_reset',
+          session: result.session,
+          message: `Ujian Anda pada ${result.examName} telah direset oleh ${req.staff!.full_name} untuk REMIDI. Silakan masuk kembali dengan NIS & token untuk mengerjakan ulang.`,
+        });
+      } catch {
+        skipped += 1;
+      }
+    }
+
+    if (resetSessions.length === 0) {
+      return res.status(400).json({ error: 'Tidak ada sesi peserta yang dapat direset.' });
+    }
+
+    store.save();
+    broadcastDashboardUpdate('session:reset_bulk', {
+      severity: 'info',
+      message: `${req.staff!.full_name} mereset ${resetSessions.length} sesi ujian peserta untuk REMIDI.`,
+    });
+
+    res.json({ reset_count: resetSessions.length, skipped });
+  });
+
   app.post('/api/tokens/generate', requireStaff(['ADMIN', 'PENGAWAS']), (req: AuthRequest, res) => {
     const {
       scope_type: rawScopeType,

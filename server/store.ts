@@ -1047,6 +1047,77 @@ class SmesaStore {
 
     return { session: { ...session }, studentName };
   }
+
+  public resetSessionForRemidi(
+    sessionId: string,
+    staff: StaffUser,
+    reason?: string,
+    persist = true
+  ): { session: ExamSession; studentName: string; studentNis: string; examName: string } {
+    const session = this.db.exam_sessions.find((s) => s.session_id === sessionId);
+    if (!session) {
+      throw new Error('Sesi ujian tidak ditemukan.');
+    }
+
+    const student = this.db.students.find((s) => s.id === session.student_id);
+    const exam = this.db.exams.find((e) => e.id === session.exam_id);
+    const studentName = student?.nama || 'Peserta';
+    const studentNis = student?.nis || '-';
+    const examName = exam?.nama_ujian || '-';
+    const nowIso = new Date().toISOString();
+    const nextRemidi = (session.remidi_count || 0) + 1;
+    const cleanReason =
+      typeof reason === 'string' && reason.trim()
+        ? reason.trim().slice(0, 200)
+        : `Remidi ke-${nextRemidi}`;
+
+    // If the student previously used a personal token that was invalidated, restore it if not expired
+    // so they can either reuse their personal token or enter a new/shared token for remidi.
+    if (session.current_token_id) {
+      const boundTok = this.db.tokens.find((t) => t.id === session.current_token_id);
+      if (
+        boundTok &&
+        boundTok.status === 'INVALID' &&
+        (boundTok.usage_mode || 'SINGLE_STUDENT') !== 'MULTI_STUDENT' &&
+        new Date(boundTok.expires_at).getTime() > Date.now()
+      ) {
+        boundTok.status = 'USED';
+        boundTok.used_by_student_id = session.student_id;
+        boundTok.invalidated_at = null;
+      }
+    }
+
+    session.status = 'NOT_STARTED';
+    session.started_at = null;
+    session.ended_at = null;
+    session.violation_count = 0;
+    session.is_fullscreen = false;
+    session.remidi_count = nextRemidi;
+    session.last_activity = `Ujian direset untuk REMIDI #${nextRemidi} oleh ${staff.full_name} (${cleanReason}) — siswa dapat mengerjakan ulang`;
+    session.last_activity_at = nowIso;
+
+    this.addActivity(
+      staff.full_name,
+      staff.role,
+      `Mereset ujian ${studentName} (${studentNis}) pada ${examName} untuk REMIDI #${nextRemidi} (${cleanReason})`,
+      { session_id: session.session_id, exam_id: session.exam_id, student_id: session.student_id }
+    );
+
+    this.addAudit(
+      'reset_ujian',
+      staff.full_name,
+      staff.role,
+      session.session_id,
+      `Reset ujian (REMIDI #${nextRemidi}) untuk ${studentName} (${studentNis}) — ${examName}: ${cleanReason}`,
+      { remidi_count: nextRemidi }
+    );
+
+    if (persist) {
+      this.save();
+    }
+
+    return { session: { ...session }, studentName, studentNis, examName };
+  }
 }
 
 export const store = new SmesaStore();

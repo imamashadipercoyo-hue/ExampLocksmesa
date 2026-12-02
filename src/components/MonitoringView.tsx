@@ -8,7 +8,7 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
-import { formatTime } from '../lib/api';
+import { ApiError, apiRequest, formatTime } from '../lib/api';
 import { downloadExcelWorkbook } from '../lib/excel';
 import type { DashboardSnapshot, EnrichedSession, SessionStatus, StaffUser } from '../types';
 import { BrandMark } from './BrandMark';
@@ -17,6 +17,7 @@ import { SessionStatusText } from './StatusIndicator';
 interface MonitoringViewProps {
   snapshot: DashboardSnapshot;
   currentUser: StaffUser;
+  authToken: string;
   onSelectSession: (sessionId: string) => void;
   onNotify?: (severity: 'success' | 'info' | 'warning' | 'danger', message: string) => void;
 }
@@ -315,6 +316,7 @@ function MonitoringReportDocument({
 export function MonitoringView({
   snapshot,
   currentUser,
+  authToken,
   onSelectSession,
   onNotify,
 }: MonitoringViewProps) {
@@ -324,6 +326,15 @@ export function MonitoringView({
   const [kelasFilter, setKelasFilter] = useState('ALL');
   const [examFilter, setExamFilter] = useState('ALL');
   const [exportingExcel, setExportingExcel] = useState(false);
+
+  // Reset Ujian (Remidi) modal state
+  const [resetTarget, setResetTarget] = useState<
+    | { mode: 'SINGLE'; session: EnrichedSession }
+    | { mode: 'BULK'; sessions: EnrichedSession[] }
+    | null
+  >(null);
+  const [resetReason, setResetReason] = useState('');
+  const [resetting, setResetting] = useState(false);
 
   // Print preview modal state
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -594,6 +605,54 @@ export function MonitoringView({
     }
   }
 
+  const completedInView = useMemo(
+    () => filtered.filter((s) => s.status === 'COMPLETED'),
+    [filtered]
+  );
+
+  async function handleConfirmReset() {
+    if (!resetTarget || resetting) return;
+    setResetting(true);
+    try {
+      if (resetTarget.mode === 'SINGLE') {
+        await apiRequest(`/api/sessions/${resetTarget.session.session_id}/reset`, {
+          method: 'POST',
+          token: authToken,
+          body: { reason: resetReason.trim() || undefined },
+        });
+        onNotify?.(
+          'success',
+          `Ujian ${resetTarget.session.student_nama} berhasil direset untuk REMIDI. Siswa kini dapat mengulangi ujian.`
+        );
+      } else {
+        const res = await apiRequest<{ reset_count: number; skipped: number }>(
+          '/api/sessions/reset-bulk',
+          {
+            method: 'POST',
+            token: authToken,
+            body: {
+              session_ids: resetTarget.sessions.map((s) => s.session_id),
+              reason: resetReason.trim() || undefined,
+            },
+          }
+        );
+        onNotify?.(
+          'success',
+          `Berhasil mereset ${res.reset_count} peserta untuk REMIDI. Siswa dapat masuk dan mengulangi ujian kembali.`
+        );
+      }
+      setResetTarget(null);
+      setResetReason('');
+    } catch (err) {
+      onNotify?.(
+        'danger',
+        err instanceof ApiError ? err.message : 'Gagal mereset ujian peserta.'
+      );
+    } finally {
+      setResetting(false);
+    }
+  }
+
   return (
     <>
       {/* Interactive Screen View (Hidden when Printing) */}
@@ -603,12 +662,26 @@ export function MonitoringView({
           <div>
             <h1 className="text-2xl font-bold text-[#0B1F3A]">Monitoring Peserta Realtime</h1>
             <p className="text-sm text-slate-600 mt-0.5">
-              Pembaruan status otomatis melalui WebSocket. Filter berdasarkan jurusan, kelas, ujian, atau cetak
-              laporan monitoring resmi.
+              Pembaruan status otomatis melalui WebSocket. Filter jurusan/kelas, buka kunci, reset ujian untuk
+              remidi, atau cetak laporan monitoring resmi.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {completedInView.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setResetReason('');
+                  setResetTarget({ mode: 'BULK', sessions: completedInView });
+                }}
+                className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-50 border border-blue-300 text-blue-800 hover:bg-blue-100 transition-colors inline-flex items-center gap-1.5"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Reset Remidi ({completedInView.length} Selesai)
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleExportExcel}
@@ -843,6 +916,11 @@ export function MonitoringView({
                       </td>
                       <td className="py-3 px-4">
                         <SessionStatusText status={s.status} />
+                        {(s.remidi_count || 0) > 0 && (
+                          <div className="text-[11px] font-semibold text-blue-700 mt-0.5">
+                            Remidi #{s.remidi_count}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-right font-mono tabular-nums font-bold">
                         <span
@@ -864,18 +942,34 @@ export function MonitoringView({
                         </div>
                       </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => onSelectSession(s.session_id)}
-                          className={`px-3 py-1.5 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
-                            s.status === 'LOCKED'
-                              ? 'bg-red-700 hover:bg-red-800 text-white'
-                              : 'bg-slate-100 hover:bg-slate-200 text-slate-800'
-                          }`}
-                        >
-                          {s.status === 'LOCKED' && <Unlock className="w-3.5 h-3.5" />}
-                          {s.status === 'LOCKED' ? 'Buka Kunci' : 'Detail'}
-                        </button>
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {s.status === 'COMPLETED' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setResetReason('');
+                                setResetTarget({ mode: 'SINGLE', session: s });
+                              }}
+                              className="px-2.5 py-1.5 rounded-md text-xs font-semibold inline-flex items-center gap-1 transition-colors bg-blue-700 hover:bg-blue-800 text-white"
+                              title="Reset ujian agar siswa dapat mengulangi untuk remidi"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              Reset Remidi
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onSelectSession(s.session_id)}
+                            className={`px-3 py-1.5 rounded-md text-xs font-semibold inline-flex items-center gap-1.5 transition-colors ${
+                              s.status === 'LOCKED'
+                                ? 'bg-red-700 hover:bg-red-800 text-white'
+                                : 'bg-slate-100 hover:bg-slate-200 text-slate-800'
+                            }`}
+                          >
+                            {s.status === 'LOCKED' && <Unlock className="w-3.5 h-3.5" />}
+                            {s.status === 'LOCKED' ? 'Buka Kunci' : 'Detail'}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -989,6 +1083,107 @@ export function MonitoringView({
                   printedAt={printedAt}
                   currentUser={currentUser}
                 />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reset Ujian (Remidi) Confirmation Modal */}
+      {resetTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-4 print:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-remidi-modal-title"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full shadow-2xl overflow-hidden">
+            <div className="bg-[#0B1F3A] text-white px-5 py-4 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <RotateCcw className="w-4 h-4 text-blue-300 shrink-0" />
+                <h2 id="reset-remidi-modal-title" className="text-sm font-bold">
+                  {resetTarget.mode === 'SINGLE'
+                    ? 'Reset Ujian Siswa (Remidi)'
+                    : `Reset Ujian Massal (${resetTarget.sessions.length} Peserta)`}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResetTarget(null)}
+                disabled={resetting}
+                className="p-1 rounded-lg text-blue-200 hover:text-white hover:bg-white/10 transition-colors"
+                aria-label="Tutup dialog"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs text-slate-700">
+              {resetTarget.mode === 'SINGLE' ? (
+                <div className="p-3.5 rounded-lg bg-blue-50/70 border border-blue-200 space-y-1">
+                  <div className="font-bold text-slate-900 text-sm">
+                    {resetTarget.session.student_nama}{' '}
+                    <span className="font-mono text-xs font-normal text-slate-600">
+                      ({resetTarget.session.student_nis})
+                    </span>
+                  </div>
+                  <div className="text-slate-600">
+                    {resetTarget.session.student_kelas} · {resetTarget.session.exam_nama}
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3.5 rounded-lg bg-blue-50/70 border border-blue-200 space-y-1.5">
+                  <div className="font-bold text-slate-900">
+                    Mereset {resetTarget.sessions.length} peserta berstatus Selesai
+                  </div>
+                  <div className="text-slate-600">
+                    Filter aktif: <strong>{activeJurusanLabel}</strong> · <strong>{activeKelasLabel}</strong> ·{' '}
+                    <strong>{activeExamLabel}</strong>
+                  </div>
+                </div>
+              )}
+
+              <p className="leading-relaxed text-slate-600">
+                Status ujian akan dikembalikan ke <strong>Belum Mulai</strong> dan hitungan pelanggaran direset ke{' '}
+                <strong>0/3</strong> sehingga siswa dapat masuk kembali dan mengulangi ujian untuk{' '}
+                <strong>Remidi</strong>.
+              </p>
+
+              <div>
+                <label
+                  htmlFor="monitoring-reset-reason"
+                  className="block text-[11px] font-semibold text-slate-700 mb-1"
+                >
+                  Catatan Remidi / Alasan Reset (Opsional)
+                </label>
+                <input
+                  id="monitoring-reset-reason"
+                  type="text"
+                  value={resetReason}
+                  onChange={(e) => setResetReason(e.target.value)}
+                  placeholder="Contoh: Remidi Perbaikan Nilai / Ujian Ulang"
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setResetTarget(null)}
+                  disabled={resetting}
+                  className="min-h-[40px] px-4 py-2 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 font-semibold transition-colors"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmReset}
+                  disabled={resetting}
+                  className="min-h-[40px] px-4 py-2 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white font-bold transition-colors inline-flex items-center gap-1.5"
+                >
+                  <RotateCcw className={`w-3.5 h-3.5 ${resetting ? 'animate-spin' : ''}`} />
+                  {resetting ? 'Mereset...' : 'Ya, Reset untuk Remidi'}
+                </button>
               </div>
             </div>
           </div>

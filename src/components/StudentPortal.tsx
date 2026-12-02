@@ -424,6 +424,26 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
             triggerWarningFeedback(3);
             void exitDeviceFullscreen();
             onNotify('danger', msg.message || 'Sesi ujian Anda dikunci langsung oleh pengawas.');
+          } else if (msg.type === 'student:session_reset') {
+            closed = true;
+            monitoringEnabledRef.current = false;
+            void exitDeviceFullscreen();
+            setBearerToken(null);
+            setSession(null);
+            setWarningModal(null);
+            setFullscreenBreach(false);
+            setPrivacyCurtainReason(null);
+            setConfirmCompleteOpen(false);
+            setUnlockCode('');
+            setUnlockError('');
+            setUnlockReadyHint('');
+            setLockedReasonNotice('');
+            setStage('GATE');
+            onNotify(
+              'success',
+              msg.message ||
+                'Ujian Anda telah direset oleh petugas untuk REMIDI. Silakan masukkan token untuk mengerjakan ulang.'
+            );
           } else if (msg.type === 'student:session_replaced') {
             closed = true;
             monitoringEnabledRef.current = false;

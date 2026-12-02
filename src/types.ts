@@ -46,6 +46,7 @@ export type AuditAction =
   | 'generate_token'
   | 'revoke_token'
   | 'unlock'
+  | 'reset_ujian'
   | 'token_baru'
   | 'selesai_ujian'
   | 'student_upsert'
@@ -127,6 +128,7 @@ export interface ExamSession {
   last_activity: string;
   last_activity_at: string;
   unlocked_count: number;
+  remidi_count?: number;
   is_fullscreen: boolean;
 }
 

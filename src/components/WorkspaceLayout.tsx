@@ -296,6 +296,7 @@ export function WorkspaceLayout({
                 <MonitoringView
                   snapshot={snapshot}
                   currentUser={user}
+                  authToken={authToken}
                   onSelectSession={setSelectedSessionId}
                   onNotify={onNotify}
                 />
