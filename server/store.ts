@@ -27,6 +27,27 @@ export interface StoredStaffUser extends StaffUser {
   password_hash: string;
 }
 
+export type DeletionTable =
+  | 'students'
+  | 'exams'
+  | 'majors'
+  | 'staff_users'
+  | 'exam_sessions'
+  | 'tokens';
+
+export type PendingDeletions = Record<DeletionTable, string[]>;
+
+export function createEmptyPendingDeletions(): PendingDeletions {
+  return {
+    students: [],
+    exams: [],
+    majors: [],
+    staff_users: [],
+    exam_sessions: [],
+    tokens: [],
+  };
+}
+
 export interface PersistedDatabase {
   initialized_auth: boolean;
   staff_users: StoredStaffUser[];
@@ -38,6 +59,8 @@ export interface PersistedDatabase {
   violations: Violation[];
   activity_logs: ActivityLog[];
   audit_logs: AuditLog[];
+  pending_push?: boolean;
+  pending_deletions?: PendingDeletions;
   sheet_sync: {
     web_app_url: string;
     sync_secret: string;
@@ -111,14 +134,25 @@ export function verifyBearerToken(token: string): BearerPayload | null {
   }
 }
 
-export function generateUniqueTokenCode(prefix = 'SMS'): string {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let part = '';
-  const bytes = crypto.randomBytes(6);
-  for (let i = 0; i < 6; i++) {
-    part += alphabet[bytes[i] % alphabet.length];
+export function generateUniqueTokenCode(): string {
+  const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const digits = '23456789';
+  const alphabet = letters + digits;
+  const chars: string[] = [];
+  // Guarantee at least 1 letter and 1 digit so spreadsheets never coerce token codes into numbers
+  chars.push(letters[crypto.randomInt(0, letters.length)]);
+  chars.push(digits[crypto.randomInt(0, digits.length)]);
+  for (let i = 0; i < 4; i++) {
+    chars.push(alphabet[crypto.randomInt(0, alphabet.length)]);
   }
-  return `${prefix}-${part}`;
+  // Fisher-Yates shuffle for uniform randomness across all 6 positions
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(0, i + 1);
+    const tmp = chars[i];
+    chars[i] = chars[j];
+    chars[j] = tmp;
+  }
+  return chars.join('');
 }
 
 export function validateGoogleFormUrl(rawUrl: string): { valid: boolean; normalized: string; error?: string } {
@@ -447,6 +481,8 @@ function createInitialSeed(): PersistedDatabase {
     violations,
     activity_logs,
     audit_logs,
+    pending_push: false,
+    pending_deletions: createEmptyPendingDeletions(),
     sheet_sync: {
       web_app_url: defaultAppsScriptUrl,
       sync_secret: process.env.GOOGLE_SHEET_SYNC_SECRET?.trim() || '',
@@ -476,8 +512,28 @@ class SmesaStore {
         const raw = fs.readFileSync(DB_FILE, 'utf8');
         const parsed = JSON.parse(raw) as PersistedDatabase;
         if (parsed && Array.isArray(parsed.students) && Array.isArray(parsed.exams)) {
+          let migrated = false;
           if (!Array.isArray(parsed.majors)) {
             parsed.majors = createDefaultMajors(new Date().toISOString());
+            migrated = true;
+          }
+          if (!parsed.pending_deletions || typeof parsed.pending_deletions !== 'object') {
+            parsed.pending_deletions = createEmptyPendingDeletions();
+            migrated = true;
+          } else {
+            const empty = createEmptyPendingDeletions();
+            for (const key of Object.keys(empty) as DeletionTable[]) {
+              if (!Array.isArray(parsed.pending_deletions[key])) {
+                parsed.pending_deletions[key] = [];
+                migrated = true;
+              }
+            }
+          }
+          if (typeof parsed.pending_push !== 'boolean') {
+            parsed.pending_push = false;
+            migrated = true;
+          }
+          if (migrated) {
             this.persist(parsed);
           }
           return parsed;
@@ -544,7 +600,53 @@ class SmesaStore {
     this.onMutationCallbacks.push(cb);
   }
 
+  public markDeletion(table: DeletionTable, rawKey: string) {
+    const key = String(rawKey ?? '').trim().toLowerCase();
+    if (!key) return;
+    if (!this.db.pending_deletions) {
+      this.db.pending_deletions = createEmptyPendingDeletions();
+    }
+    const list = this.db.pending_deletions[table];
+    if (!list.includes(key)) {
+      list.push(key);
+    }
+    this.db.pending_push = true;
+  }
+
+  public clearDeletion(table: DeletionTable, rawKey: string) {
+    const key = String(rawKey ?? '').trim().toLowerCase();
+    if (!key || !this.db.pending_deletions) return;
+    const list = this.db.pending_deletions[table];
+    const idx = list.indexOf(key);
+    if (idx !== -1) {
+      list.splice(idx, 1);
+    }
+  }
+
+  public isPendingDeletion(table: DeletionTable, rawKey: string): boolean {
+    const key = String(rawKey ?? '').trim().toLowerCase();
+    if (!key || !this.db.pending_deletions) return false;
+    return this.db.pending_deletions[table].includes(key);
+  }
+
+  public hasPendingPush(): boolean {
+    if (this.db.pending_push) return true;
+    if (!this.db.pending_deletions) return false;
+    return (Object.keys(this.db.pending_deletions) as DeletionTable[]).some(
+      (k) => this.db.pending_deletions![k].length > 0
+    );
+  }
+
+  public clearPendingSyncState() {
+    this.db.pending_push = false;
+    this.db.pending_deletions = createEmptyPendingDeletions();
+    this.persist(this.db);
+  }
+
   public save(triggerAutoSync = true) {
+    if (triggerAutoSync) {
+      this.db.pending_push = true;
+    }
     this.persist(this.db);
     if (triggerAutoSync) {
       for (const cb of this.onMutationCallbacks) {
@@ -1117,6 +1219,252 @@ class SmesaStore {
     }
 
     return { session: { ...session }, studentName, studentNis, examName };
+  }
+
+  /**
+   * Permanently removes an exam session along with its violations and activity logs
+   * from the database, cleans up token usage references, and marks deletion tombstones.
+   */
+  public deleteSession(
+    sessionId: string,
+    staff: StaffUser,
+    persist = true
+  ): {
+    sessionId: string;
+    studentId: string;
+    studentName: string;
+    studentNis: string;
+    examName: string;
+    removedViolations: number;
+    removedActivities: number;
+  } {
+    const idx = this.db.exam_sessions.findIndex((s) => s.session_id === sessionId);
+    if (idx === -1) {
+      throw new Error('Sesi ujian tidak ditemukan di database.');
+    }
+
+    const [removed] = this.db.exam_sessions.splice(idx, 1);
+    const student = this.db.students.find((s) => s.id === removed.student_id);
+    const exam = this.db.exams.find((e) => e.id === removed.exam_id);
+    const studentName = student?.nama || 'Peserta';
+    const studentNis = student?.nis || '-';
+    const examName = exam?.nama_ujian || '-';
+
+    // Cascade-delete violations & activity logs belonging to this exam session
+    const prevViolations = this.db.violations.length;
+    this.db.violations = this.db.violations.filter((v) => v.session_id !== removed.session_id);
+    const removedViolations = prevViolations - this.db.violations.length;
+
+    const prevActivities = this.db.activity_logs.length;
+    this.db.activity_logs = this.db.activity_logs.filter((a) => a.session_id !== removed.session_id);
+    const removedActivities = prevActivities - this.db.activity_logs.length;
+
+    // Clean up token usage reference so the student can re-enter cleanly if needed
+    if (removed.current_token_id) {
+      const tok = this.db.tokens.find((t) => t.id === removed.current_token_id);
+      if (tok) {
+        const usageMode = tok.is_unlock_token ? 'SINGLE_STUDENT' : tok.usage_mode || 'SINGLE_STUDENT';
+        if (usageMode === 'MULTI_STUDENT') {
+          if (Array.isArray(tok.used_by_student_ids)) {
+            tok.used_by_student_ids = tok.used_by_student_ids.filter((id) => id !== removed.student_id);
+            tok.usage_count = tok.used_by_student_ids.length;
+          }
+        } else if (
+          tok.used_by_student_id === removed.student_id &&
+          tok.status === 'USED' &&
+          !tok.is_unlock_token &&
+          new Date(tok.expires_at).getTime() > Date.now()
+        ) {
+          tok.used_by_student_id = null;
+          tok.usage_count = 0;
+          tok.status = 'ACTIVE';
+        }
+      }
+    }
+
+    this.markDeletion('exam_sessions', removed.session_id);
+
+    this.addActivity(
+      staff.full_name,
+      staff.role,
+      `Menghapus sesi ujian ${studentName} (${studentNis}) pada ${examName} dari database`,
+      { exam_id: removed.exam_id, student_id: removed.student_id }
+    );
+
+    this.addAudit(
+      'delete_session',
+      staff.full_name,
+      staff.role,
+      removed.session_id,
+      `Menghapus data sesi ujian ${studentName} (${studentNis}) — ${examName} (+ ${removedViolations} log pelanggaran)`,
+      { removed_violations: removedViolations, removed_activities: removedActivities }
+    );
+
+    if (persist) {
+      this.save(false);
+    }
+
+    return {
+      sessionId: removed.session_id,
+      studentId: removed.student_id,
+      studentName,
+      studentNis,
+      examName,
+      removedViolations,
+      removedActivities,
+    };
+  }
+
+  /**
+   * Permanently removes a student and cascade-deletes all their exam sessions,
+   * violations, activity logs, and personal token assignments.
+   */
+  public deleteStudentCascade(
+    studentId: string,
+    staff: StaffUser
+  ): {
+    removed: Student;
+    removedSessionIds: string[];
+    removedViolations: number;
+  } {
+    const idx = this.db.students.findIndex((s) => s.id === studentId);
+    if (idx === -1) {
+      throw new Error('Siswa tidak ditemukan.');
+    }
+
+    const [removed] = this.db.students.splice(idx, 1);
+    const removedSessions = this.db.exam_sessions.filter((s) => s.student_id === removed.id);
+    const removedSessionIds = removedSessions.map((s) => s.session_id);
+    const removedSessionIdSet = new Set(removedSessionIds);
+
+    this.db.exam_sessions = this.db.exam_sessions.filter((s) => s.student_id !== removed.id);
+
+    const prevViolations = this.db.violations.length;
+    this.db.violations = this.db.violations.filter(
+      (v) => v.student_id !== removed.id && !removedSessionIdSet.has(v.session_id)
+    );
+    const removedViolations = prevViolations - this.db.violations.length;
+
+    this.db.activity_logs = this.db.activity_logs.filter(
+      (a) => a.student_id !== removed.id && (!a.session_id || !removedSessionIdSet.has(a.session_id))
+    );
+
+    // Clean up token references to this deleted student
+    for (const tok of this.db.tokens) {
+      if (Array.isArray(tok.used_by_student_ids) && tok.used_by_student_ids.includes(removed.id)) {
+        tok.used_by_student_ids = tok.used_by_student_ids.filter((id) => id !== removed.id);
+        tok.usage_count = tok.used_by_student_ids.length;
+      }
+      if (tok.used_by_student_id === removed.id) {
+        tok.used_by_student_id = null;
+      }
+      if (tok.student_id === removed.id) {
+        tok.student_id = null;
+      }
+    }
+
+    this.markDeletion('students', removed.id);
+    this.markDeletion('students', removed.nis);
+    for (const sid of removedSessionIds) {
+      this.markDeletion('exam_sessions', sid);
+    }
+
+    this.addAudit(
+      'student_upsert',
+      staff.full_name,
+      staff.role,
+      removed.id,
+      `Menghapus siswa ${removed.nama} (${removed.nis}) beserta ${removedSessionIds.length} sesi & ${removedViolations} log pelanggaran`
+    );
+    this.save(false);
+
+    return { removed, removedSessionIds, removedViolations };
+  }
+
+  /**
+   * Permanently removes an exam schedule and cascade-deletes all sessions,
+   * violations, activity logs, and exam-specific tokens associated with it.
+   */
+  public deleteExamCascade(
+    examId: string,
+    staff: StaffUser
+  ): {
+    removed: Exam;
+    removedSessionIds: string[];
+    removedTokens: number;
+  } {
+    const idx = this.db.exams.findIndex((e) => e.id === examId);
+    if (idx === -1) {
+      throw new Error('Jadwal ujian tidak ditemukan.');
+    }
+
+    const [removed] = this.db.exams.splice(idx, 1);
+    const removedSessions = this.db.exam_sessions.filter((s) => s.exam_id === removed.id);
+    const removedSessionIds = removedSessions.map((s) => s.session_id);
+    const removedSessionIdSet = new Set(removedSessionIds);
+
+    this.db.exam_sessions = this.db.exam_sessions.filter((s) => s.exam_id !== removed.id);
+    this.db.violations = this.db.violations.filter(
+      (v) => v.exam_id !== removed.id && !removedSessionIdSet.has(v.session_id)
+    );
+    this.db.activity_logs = this.db.activity_logs.filter(
+      (a) => a.exam_id !== removed.id && (!a.session_id || !removedSessionIdSet.has(a.session_id))
+    );
+
+    const removedTokensList = this.db.tokens.filter(
+      (t) => (t.scope_type || 'EXAM') === 'EXAM' && t.exam_id === removed.id
+    );
+    this.db.tokens = this.db.tokens.filter(
+      (t) => !((t.scope_type || 'EXAM') === 'EXAM' && t.exam_id === removed.id)
+    );
+
+    this.markDeletion('exams', removed.id);
+    for (const sid of removedSessionIds) {
+      this.markDeletion('exam_sessions', sid);
+    }
+    for (const tok of removedTokensList) {
+      this.markDeletion('tokens', tok.id);
+    }
+
+    this.addAudit(
+      'exam_upsert',
+      staff.full_name,
+      staff.role,
+      removed.id,
+      `Menghapus jadwal ujian "${removed.nama_ujian}" beserta ${removedSessionIds.length} sesi & ${removedTokensList.length} token`
+    );
+    this.save(false);
+
+    return { removed, removedSessionIds, removedTokens: removedTokensList.length };
+  }
+
+  /**
+   * Permanently removes a token from the database.
+   */
+  public deleteToken(tokenId: string, staff: StaffUser): TokenRecord {
+    const idx = this.db.tokens.findIndex((t) => t.id === tokenId);
+    if (idx === -1) {
+      throw new Error('Token tidak ditemukan.');
+    }
+
+    const [removed] = this.db.tokens.splice(idx, 1);
+    for (const s of this.db.exam_sessions) {
+      if (s.current_token_id === removed.id) {
+        s.current_token_id = null;
+      }
+    }
+
+    this.markDeletion('tokens', removed.id);
+    this.addAudit(
+      'delete_token',
+      staff.full_name,
+      staff.role,
+      removed.id,
+      `Menghapus permanen token ${removed.code}`
+    );
+    this.save(false);
+
+    return removed;
   }
 }
 

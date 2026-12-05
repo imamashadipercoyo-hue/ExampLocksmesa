@@ -152,7 +152,6 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
   const [exam, setExam] = useState<Exam | null>(null);
 
   // Lock, Anti-Screenshot Curtain, & Warning state
-  const [fullscreenSupported, setFullscreenSupported] = useState(true);
   const [fullscreenBreach, setFullscreenBreach] = useState(false);
   const [privacyCurtainReason, setPrivacyCurtainReason] = useState<string | null>(null);
   const [lockedReasonNotice, setLockedReasonNotice] = useState('');
@@ -186,12 +185,15 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
   const bearerRef = useRef<string | null>(null);
   const stageRef = useRef<PortalStage>('GATE');
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
-  const baselineViewportRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
   const gateFormRef = useRef<HTMLDivElement | null>(null);
   const examIframeRef = useRef<HTMLIFrameElement | null>(null);
   const instantBlackoutRef = useRef<HTMLDivElement | null>(null);
   const preScreenshotTsRef = useRef<number>(0);
   const preScreenshotResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hiddenSinceRef = useRef<number>(0);
+  const hiddenViolationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recentQuickHideTsRef = useRef<number>(0);
+  const lastBackPressTsRef = useRef<number>(0);
   const pendingReturnNoticeRef = useRef<{
     level: 1 | 2;
     title: string;
@@ -273,7 +275,7 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
     return () => clearInterval(timer);
   }, [stage, exam, session?.started_at]);
 
-  // Keep phone/tablet screen awake during ACTIVE_EXAM (Wake Lock API)
+  // Keep phone/tablet screen awake during ACTIVE_EXAM (Wake Lock API + auto re-acquire on visibility/tap)
   useEffect(() => {
     if (stage !== 'ACTIVE_EXAM') {
       if (wakeLockRef.current) {
@@ -289,17 +291,27 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
         const nav = navigator as Navigator & {
           wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinelLike> };
         };
-        if (nav.wakeLock && !cancelled) {
+        if (nav.wakeLock && !cancelled && document.visibilityState === 'visible') {
           wakeLockRef.current = await nav.wakeLock.request('screen');
         }
       } catch {
         // Optional browser feature
       }
     };
+    const onWakeRefresh = () => {
+      if (document.visibilityState === 'visible') {
+        void requestWake();
+      }
+    };
+
     void requestWake();
+    document.addEventListener('visibilitychange', onWakeRefresh);
+    window.addEventListener('pointerdown', onWakeRefresh, { passive: true });
 
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', onWakeRefresh);
+      window.removeEventListener('pointerdown', onWakeRefresh);
       if (wakeLockRef.current) {
         wakeLockRef.current.release().catch(() => {});
         wakeLockRef.current = null;
@@ -372,7 +384,6 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
     if (!bearerToken || !session) return;
     let ws: WebSocket | null = null;
     let closed = false;
-    let hadConnectedOnce = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     const connect = () => {
@@ -380,10 +391,6 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       ws = new WebSocket(`${proto}//${window.location.host}/ws`);
       ws.onopen = () => {
         ws?.send(JSON.stringify({ type: 'auth', token: bearerToken }));
-        if (hadConnectedOnce && stageRef.current === 'ACTIVE_EXAM') {
-          void reportViolation('session_reconnect', 'Koneksi sesi ujian terputus lalu tersambung kembali');
-        }
-        hadConnectedOnce = true;
       };
       ws.onmessage = (ev) => {
         try {
@@ -443,6 +450,31 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
               'success',
               msg.message ||
                 'Ujian Anda telah direset oleh petugas untuk REMIDI. Silakan masukkan token untuk mengerjakan ulang.'
+            );
+          } else if (msg.type === 'student:session_deleted') {
+            closed = true;
+            monitoringEnabledRef.current = false;
+            void exitDeviceFullscreen();
+            setBearerToken(null);
+            setSession(null);
+            setStudent(null);
+            setExam(null);
+            setWarningModal(null);
+            setFullscreenBreach(false);
+            setPrivacyCurtainReason(null);
+            setConfirmCompleteOpen(false);
+            setUnlockCode('');
+            setUnlockError('');
+            setUnlockReadyHint('');
+            setLockedReasonNotice('');
+            setStage('GATE');
+            setError(
+              msg.message ||
+                'Sesi ujian Anda telah dihapus oleh admin/pengawas. Silakan hubungi petugas bila perlu masuk kembali.'
+            );
+            onNotify(
+              'warning',
+              msg.message || 'Sesi ujian Anda telah dihapus dari database oleh admin/pengawas.'
             );
           } else if (msg.type === 'student:session_replaced') {
             closed = true;
@@ -525,7 +557,9 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
     };
   }, [stage, bearerToken, onNotify]);
 
-  // Comprehensive Anti-Screenshot, Anti-Cheat, Split-Screen, Multi-Tab & Back-Lock Listeners
+  // Focused Anti-Cheat Listeners:
+  // ONLY genuine Switch Tab, Screenshot, and Exit/Re-enter Exam attempts count as violations.
+  // Phone popups, notifications, brief screen dim/sleep, keyboard resize, and WebSocket reconnects do NOT penalize students.
   useEffect(() => {
     if (stage !== 'ACTIVE_EXAM') {
       monitoringEnabledRef.current = false;
@@ -533,32 +567,36 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       return;
     }
 
-    // Record baseline screen dimensions for split-screen / floating-window detection
-    baselineViewportRef.current = {
-      width: window.innerWidth,
-      height: window.innerHeight,
-    };
-
     // Lock body scrolling behind fixed exam container
     const prevOverflow = document.body.style.overflow;
     const prevOverscroll = document.body.style.overscrollBehavior;
     document.body.style.overflow = 'hidden';
     document.body.style.overscrollBehavior = 'none';
 
-    // Trap Android/iOS/Desktop browser Back button during ACTIVE_EXAM
+    // Trap Browser/HP Back button: 1st accidental swipe only warns; repeated attempt to exit counts as violation
     const lockedUrl = window.location.href;
     window.history.pushState({ smesaExamLock: true }, '', lockedUrl);
     const onPopState = () => {
       if (stageRef.current === 'ACTIVE_EXAM' && !completingRef.current) {
         window.history.pushState({ smesaExamLock: true }, '', lockedUrl);
-        onNotify(
-          'warning',
-          'Tombol Kembali dikunci selama ujian berlangsung. Gunakan tombol Selesai setelah mengirim jawaban.'
-        );
+        const now = Date.now();
+        if (monitoringEnabledRef.current && now - lastBackPressTsRef.current < 12000) {
+          lastBackPressTsRef.current = 0;
+          void reportViolation(
+            'attempt_leave_page',
+            'Peserta berulang kali menekan tombol Kembali untuk berusaha keluar dari halaman ujian'
+          );
+        } else {
+          lastBackPressTsRef.current = now;
+          onNotify(
+            'warning',
+            'Tombol Kembali dikunci selama ujian. Jika terus berusaha keluar, akan tercatat sebagai pelanggaran.'
+          );
+        }
       }
     };
 
-    // Multi-Tab guard via BroadcastChannel
+    // Multi-Tab guard via BroadcastChannel (opening a 2nd exam tab in the same browser = switch tab)
     let tabChannel: BroadcastChannel | null = null;
     const tabInstanceId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     try {
@@ -570,10 +608,10 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
           if (!data || data.tabId === tabInstanceId) return;
           if (data.type === 'exam_tab_active' && monitoringEnabledRef.current) {
             tabChannel?.postMessage({ type: 'exam_tab_conflict', tabId: tabInstanceId });
-            setPrivacyCurtainReason('Terdeteksi tab ujian ganda dibuka pada browser yang sama.');
+            setPrivacyCurtainReason('Terdeteksi membuka tab ujian ganda pada browser yang sama.');
             void reportViolation(
-              'devtools_attempt',
-              'Terdeteksi membuka tab ujian ganda secara bersamaan pada perangkat yang sama'
+              'tab_switch',
+              'Terdeteksi membuka tab ujian ganda secara bersamaan (switch tab)'
             );
           }
         };
@@ -582,12 +620,8 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       // BroadcastChannel optional
     }
 
-    // Grace period after fullscreen transition settles
+    // Grace period after entering locked exam screen
     const enableTimer = setTimeout(() => {
-      baselineViewportRef.current = {
-        width: window.innerWidth,
-        height: window.innerHeight,
-      };
       monitoringEnabledRef.current = true;
     }, 950);
 
@@ -605,94 +639,126 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       if (preScreenshotResetTimerRef.current) {
         clearTimeout(preScreenshotResetTimerRef.current);
       }
-      // If no screenshot/blur occurs within 1200ms, lift the temporary pre-shield cleanly
+      // If no screenshot occurs within 1200ms, lift the temporary pre-shield cleanly without penalty
       preScreenshotResetTimerRef.current = setTimeout(() => {
-        if (!document.hidden && document.hasFocus()) {
+        if (!document.hidden) {
           releaseInstantBlackout();
         }
       }, 1200);
     };
 
+    const clearHiddenTimer = () => {
+      if (hiddenViolationTimerRef.current) {
+        clearTimeout(hiddenViolationTimerRef.current);
+        hiddenViolationTimerRef.current = null;
+      }
+    };
+
+    // Real Switch-Tab detection with 4.5s grace window so brief phone sleep/dim or popup never triggers false alarms
+    const SWITCH_TAB_GRACE_MS = 4500;
     const onVisibilityChange = () => {
+      if (!monitoringEnabledRef.current || completingRef.current) return;
+
       if (document.visibilityState === 'hidden') {
-        // 0ms instant blackout so mobile recent-apps / screenshot previews capture solid shield
+        // 0ms instant blackout for visual privacy while hidden
         engageInstantBlackout();
-        const afterPreShot = Date.now() - preScreenshotTsRef.current < 2200;
-        if (afterPreShot) {
+
+        // If preceded immediately by screenshot combo (Win+Shift / VolumeDown), count as screenshot_attempt
+        if (Date.now() - preScreenshotTsRef.current < 2200) {
           preScreenshotTsRef.current = 0;
           triggerScreenshotShield(
             'Percobaan screenshot / tangkapan layar sistem terdeteksi saat halaman disembunyikan'
           );
           return;
         }
-        setPrivacyCurtainReason('Layar soal disembunyikan karena Anda berpindah tab atau aplikasi.');
-        void reportViolation(
-          'tab_switch',
-          'Peserta meninggalkan tab / berpindah ke aplikasi lain saat ujian berlangsung'
-        );
+
+        const now = Date.now();
+        hiddenSinceRef.current = now;
+        clearHiddenTimer();
+
+        // Catch rapid repeated peeking (leaving twice within 12s even briefly)
+        const isRepeatedQuickSwitch =
+          recentQuickHideTsRef.current > 0 && now - recentQuickHideTsRef.current < 12000;
+
+        if (isRepeatedQuickSwitch) {
+          recentQuickHideTsRef.current = 0;
+          setPrivacyCurtainReason('Anda terdeteksi berpindah tab atau keluar-masuk halaman ujian.');
+          void reportViolation(
+            'tab_switch',
+            'Peserta berulang kali berpindah tab / keluar-masuk halaman ujian'
+          );
+          return;
+        }
+
+        // Wait 4.5s before flagging tab_switch so brief accidental screen off / popup dismissal is ignored
+        hiddenViolationTimerRef.current = setTimeout(() => {
+          if (
+            document.visibilityState === 'hidden' &&
+            monitoringEnabledRef.current &&
+            !completingRef.current
+          ) {
+            setPrivacyCurtainReason('Layar soal disembunyikan karena Anda berpindah tab atau aplikasi lain.');
+            void reportViolation(
+              'tab_switch',
+              'Peserta benar-benar berpindah tab / meninggalkan aplikasi ujian (> 4 detik)'
+            );
+          }
+        }, SWITCH_TAB_GRACE_MS);
       } else if (document.visibilityState === 'visible') {
+        const hiddenDuration = hiddenSinceRef.current > 0 ? Date.now() - hiddenSinceRef.current : 0;
+        hiddenSinceRef.current = 0;
+        clearHiddenTimer();
+
+        // If returned within the grace period (< 4.5s), treat as harmless popup / brief screen sleep and lift shield cleanly
+        if (hiddenDuration > 0 && hiddenDuration < SWITCH_TAB_GRACE_MS && !pendingReturnNoticeRef.current) {
+          recentQuickHideTsRef.current = Date.now();
+          releaseInstantBlackout();
+        }
+
         if (pendingReturnNoticeRef.current) {
           setWarningModal(pendingReturnNoticeRef.current);
           pendingReturnNoticeRef.current = null;
         }
-        if (fullscreenSupported && !isDocumentFullscreen() && monitoringEnabledRef.current) {
-          setFullscreenBreach(true);
-        }
       }
     };
 
-    const onPageHide = () => {
+    // Only flag pagehide when the browser is actually unloading/navigating away (not mobile bfcache/screen-off)
+    const onPageHide = (e: PageTransitionEvent) => {
       if (!monitoringEnabledRef.current || completingRef.current) return;
+      if (e.persisted) return;
       engageInstantBlackout();
-      setPrivacyCurtainReason('Halaman ujian disembunyikan dari layar utama.');
       void reportViolation(
-        'page_visibility_hidden',
-        'Halaman ujian disembunyikan (tombol Home / pindah aplikasi di perangkat)'
+        'attempt_leave_page',
+        'Peserta menutup atau keluar dari halaman ujian'
       );
     };
 
+    // Do NOT penalize fullscreen exit caused by phone notifications/popups; just keep exam locked cleanly
     const onFullscreenChange = () => {
-      if (!isDocumentFullscreen() && monitoringEnabledRef.current && !completingRef.current) {
-        engageInstantBlackout();
-        setFullscreenBreach(true);
-        void reportViolation('fullscreen_exit', 'Peserta keluar dari mode Layar Penuh (Fullscreen)');
-      } else if (isDocumentFullscreen()) {
+      if (isDocumentFullscreen()) {
         setFullscreenBreach(false);
       }
     };
 
+    // Do NOT penalize normal window.blur (caused by Android/iOS notification popups, battery alerts, calls).
+    // ONLY catch screenshot tools triggered right after Win+Shift / Cmd+Shift / VolumeDown.
     const onWindowBlur = () => {
       if (!monitoringEnabledRef.current || completingRef.current) return;
-      if (document.activeElement?.tagName === 'IFRAME') return;
-
-      // If Win+Shift / Cmd+Shift / VolumeDown was pressed right before blur, classify as screenshot_attempt!
       if (Date.now() - preScreenshotTsRef.current < 2200) {
         preScreenshotTsRef.current = 0;
         triggerScreenshotShield(
           'Percobaan screenshot / Snipping Tool / tangkapan layar sistem terdeteksi'
         );
-        return;
       }
-
-      // Immediately verify after 80ms whether user clicked into the Google Form iframe or left the exam
-      setTimeout(() => {
-        if (document.activeElement?.tagName === 'IFRAME') return;
-        if (document.visibilityState === 'hidden') return; // Handled by visibilitychange
-        if (!monitoringEnabledRef.current || completingRef.current) return;
-        engageInstantBlackout();
-        setPrivacyCurtainReason(
-          'Layar ujian dilindungi karena fokus berpindah ke jendela, panel notifikasi, atau alat tangkap layar lain.'
-        );
-        void reportViolation(
-          'window_blur',
-          'Layar ujian kehilangan fokus (panel notifikasi HP, snipping tool, jendela lain, atau split-screen)'
-        );
-      }, 80);
     };
 
+    // Genuine attempt to close or reload the exam page
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       if (!monitoringEnabledRef.current || completingRef.current) return;
-      void reportViolation('attempt_leave_page', 'Peserta mencoba menutup atau memuat ulang halaman ujian');
+      void reportViolation(
+        'attempt_leave_page',
+        'Peserta berusaha menutup, memuat ulang, atau keluar dari halaman ujian'
+      );
       e.preventDefault();
       e.returnValue = '';
     };
@@ -710,32 +776,6 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
         e.stopPropagation();
         triggerScreenshotShield(
           'Gestur 3 jari di layar HP (indikasi screenshot layar) terdeteksi dan diblokir'
-        );
-      }
-    };
-
-    const onResize = () => {
-      if (!monitoringEnabledRef.current || completingRef.current) return;
-      const base = baselineViewportRef.current;
-      if (base.width < 200) return;
-
-      const curW = window.innerWidth;
-      const curH = window.innerHeight;
-      // Ignore normal orientation swap (width & height swapped)
-      const isOrientationSwap =
-        Math.abs(curW - base.height) < 120 && Math.abs(curH - base.width) < 120;
-      if (isOrientationSwap) {
-        baselineViewportRef.current = { width: curW, height: curH };
-        return;
-      }
-
-      // Split-screen / floating window detection: width suddenly narrows < 72% of initial width
-      if (curW < base.width * 0.72) {
-        engageInstantBlackout();
-        setPrivacyCurtainReason('Mode Split-Screen atau jendela mengambang terdeteksi dan dilarang!');
-        void reportViolation(
-          'split_screen_resize',
-          `Ukuran layar menyusut drastis (${curW}x${curH} dari ${base.width}x${base.height}) — indikasi split-screen / multi-window`
         );
       }
     };
@@ -777,31 +817,14 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
         return;
       }
 
-      // 2. Inspect / DevTools / View Source / Save Page / Address Bar shortcuts (Chrome, Firefox, Edge)
-      const isDevtoolsShortcut =
+      // 2. Silently block DevTools / Copy / Cut / Paste shortcuts without causing false-positive strikes
+      const isBlockedUtilityShortcut =
         e.key === 'F12' ||
-        (e.shiftKey && e.key === 'F2') ||
-        (ctrlOrMeta && ['u', 's', 'l'].includes(key)) ||
-        (ctrlOrMeta && e.shiftKey && ['i', 'j', 'c', 'k', 'm'].includes(key));
-
-      if (isDevtoolsShortcut) {
+        (ctrlOrMeta && ['u', 's', 'c', 'x', 'v', 'a'].includes(key)) ||
+        (ctrlOrMeta && e.shiftKey && ['i', 'j', 'c', 'k'].includes(key));
+      if (isBlockedUtilityShortcut) {
         e.preventDefault();
         e.stopPropagation();
-        void reportViolation(
-          'devtools_attempt',
-          `Percobaan membuka Inspect / Source / DevTools (${e.key})`
-        );
-        return;
-      }
-
-      // 3. Copy / Cut / Paste / Select All shortcuts
-      if (ctrlOrMeta && ['c', 'x', 'v', 'a'].includes(key)) {
-        e.preventDefault();
-        e.stopPropagation();
-        void reportViolation(
-          'copy_paste_attempt',
-          `Percobaan salin/tempel konten soal (Ctrl/Cmd+${key.toUpperCase()})`
-        );
       }
     };
 
@@ -814,13 +837,9 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       }
     };
 
+    // Block clipboard copy/cut/paste silently (protection without disruptive strike modal)
     const onClipboardBlocked = (e: ClipboardEvent) => {
       e.preventDefault();
-      if (!monitoringEnabledRef.current || completingRef.current) return;
-      void reportViolation(
-        'copy_paste_attempt',
-        `Percobaan ${e.type === 'paste' ? 'menempel (paste)' : 'menyalin (copy/cut)'} konten soal`
-      );
     };
 
     const onContextMenu = (e: MouseEvent) => {
@@ -830,25 +849,6 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
     const onDragStart = (e: DragEvent) => {
       e.preventDefault();
     };
-
-    // Lightweight docked DevTools detector on desktop (non-touch devices)
-    const isCoarsePointer =
-      typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
-    const devtoolsCheckInterval = !isCoarsePointer
-      ? setInterval(() => {
-          if (!monitoringEnabledRef.current || completingRef.current) return;
-          const widthGap = window.outerWidth - window.innerWidth;
-          const heightGap = window.outerHeight - window.innerHeight;
-          if (widthGap > 220 || heightGap > 240) {
-            engageInstantBlackout();
-            setPrivacyCurtainReason('Panel pengembang (DevTools) terdeteksi terbuka pada browser.');
-            void reportViolation(
-              'devtools_attempt',
-              'Terdeteksi panel Inspect / DevTools terbuka saat ujian berlangsung'
-            );
-          }
-        }, 2500)
-      : null;
 
     document.addEventListener('visibilitychange', onVisibilityChange);
     document.addEventListener('fullscreenchange', onFullscreenChange);
@@ -863,7 +863,6 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
     window.addEventListener('blur', onWindowBlur);
     window.addEventListener('beforeunload', onBeforeUnload);
     window.addEventListener('beforeprint', onBeforePrint);
-    window.addEventListener('resize', onResize);
     window.addEventListener('popstate', onPopState);
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('keyup', onKeyUp, true);
@@ -871,8 +870,8 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
 
     return () => {
       clearTimeout(enableTimer);
+      clearHiddenTimer();
       if (preScreenshotResetTimerRef.current) clearTimeout(preScreenshotResetTimerRef.current);
-      if (devtoolsCheckInterval) clearInterval(devtoolsCheckInterval);
       if (tabChannel) tabChannel.close();
       monitoringEnabledRef.current = false;
       releaseInstantBlackout();
@@ -891,7 +890,6 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('beforeprint', onBeforePrint);
-      window.removeEventListener('resize', onResize);
       window.removeEventListener('popstate', onPopState);
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('keyup', onKeyUp, true);
@@ -899,7 +897,6 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
     };
   }, [
     stage,
-    fullscreenSupported,
     reportViolation,
     onNotify,
     engageInstantBlackout,
@@ -943,7 +940,6 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
       nativeFullscreenOk = false;
     }
 
-    setFullscreenSupported(nativeFullscreenOk);
     setFullscreenBreach(false);
     setPrivacyCurtainReason(null);
 
@@ -1505,8 +1501,8 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
                     required
                     autoComplete="off"
                     value={unlockCode}
-                    onChange={(e) => setUnlockCode(e.target.value.toUpperCase())}
-                    placeholder="Contoh: UNLK-XXXXXX"
+                    onChange={(e) => setUnlockCode(e.target.value.replace(/\s+/g, '').toUpperCase())}
+                    placeholder="Contoh: K7M4P9 (6 karakter)"
                     className="w-full min-h-[46px] px-4 py-2.5 text-base font-mono tracking-wider uppercase border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
                   />
                   <button
@@ -1619,21 +1615,21 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
               {/* Clear 3-Item Security Protection Summary */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
                 <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                  <div className="font-bold text-[#0B1F3A]">Layar Penuh Terkunci</div>
+                  <div className="font-bold text-[#0B1F3A]">Anti Pindah Tab & Aplikasi</div>
                   <div className="text-slate-600 mt-0.5">
-                    Anti-pindah tab, anti split-screen, & anti tombol kembali.
+                    Berpindah tab/aplikasi lain atau membuka tab ganda otomatis tercatat.
                   </div>
                 </div>
                 <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
                   <div className="font-bold text-[#0B1F3A]">Proteksi Anti-Screenshot</div>
                   <div className="text-slate-600 mt-0.5">
-                    Tirai pengaman instan, blokir cetak, & watermark NIS/Nama.
+                    Tirai pengaman instan, blokir cetak layar, & watermark NIS/Nama.
                   </div>
                 </div>
                 <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                  <div className="font-bold text-[#0B1F3A]">1 Perangkat Realtime</div>
+                  <div className="font-bold text-[#0B1F3A]">Anti Keluar-Masuk Ujian</div>
                   <div className="text-slate-600 mt-0.5">
-                    Tautan soal disembunyikan & dipantau langsung pengawas.
+                    Menutup, muat ulang, atau keluar-masuk halaman ujian tercatat otomatis.
                   </div>
                 </div>
               </div>
@@ -1646,8 +1642,10 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
                     terkunci (mendukung HP Android, iOS, Tablet, Chromebook, dan Komputer).
                   </li>
                   <li>
-                    Dilarang mengambil <strong>screenshot / cetak layar</strong>, menyalin soal, membuka
-                    split-screen, menekan tombol Home, atau berpindah ke aplikasi/tab lain.
+                    Pelanggaran hanya dicatat untuk tindakan nyata: <strong>berpindah tab/aplikasi lain</strong>,{' '}
+                    <strong>mengambil screenshot / cetak layar</strong>, serta{' '}
+                    <strong>berusaha keluar-masuk atau memuat ulang halaman ujian</strong>. Popup notifikasi HP
+                    atau layar mati sebentar tidak dianggap pelanggaran.
                   </li>
                   <li>
                     Pelanggaran ke-1 & ke-2 langsung menyembunyikan layar soal dan menampilkan{' '}
@@ -1885,8 +1883,8 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
                     autoComplete="off"
                     required
                     value={tokenCode}
-                    onChange={(e) => setTokenCode(e.target.value.toUpperCase())}
-                    placeholder="Contoh: SMS-RPL201 / ALL-XXXXXX"
+                    onChange={(e) => setTokenCode(e.target.value.replace(/\s+/g, '').toUpperCase())}
+                    placeholder="Contoh: K7M4P9 (maks. 6 karakter)"
                     className="w-full min-h-[48px] px-4 py-3 text-base sm:text-sm font-mono uppercase tracking-wider border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-blue-600"
                   />
                 </div>
@@ -1992,8 +1990,8 @@ export function StudentPortal({ onOpenStaffLogin, onNotify }: StudentPortalProps
               <div className="pt-5 mt-5 border-t border-white/15 text-xs text-blue-200/90 flex items-start gap-2 leading-relaxed">
                 <ShieldCheck className="w-4 h-4 text-blue-300 shrink-0 mt-0.5" />
                 <span>
-                  Layar otomatis terkunci selama ujian. Pelanggaran (screenshot, split-screen, salin teks, pindah
-                  tab/aplikasi, keluar fullscreen) tercatat realtime di server dan dapat dikunci langsung oleh
+                  Layar otomatis terkunci selama ujian. Pelanggaran (pindah tab/aplikasi, screenshot/cetak layar,
+                  dan berusaha keluar-masuk ujian) tercatat realtime di server dan dapat dikunci langsung oleh
                   pengawas.
                 </span>
               </div>

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { CheckCircle2, Lock, RotateCcw, ShieldAlert, Unlock, X } from 'lucide-react';
+import { CheckCircle2, Lock, RotateCcw, ShieldAlert, Trash2, Unlock, X } from 'lucide-react';
 import { ApiError, apiRequest, formatDateTime, formatTime } from '../lib/api';
 import type { ActivityLog, Exam, ExamSession, Student, TokenRecord, Violation } from '../types';
 import { formatViolationLabel, SessionStatusText, TokenStatusText } from './StatusIndicator';
@@ -40,6 +40,10 @@ export function SessionDetailModal({
   const [resetting, setResetting] = useState(false);
   const [resetSuccess, setResetSuccess] = useState(false);
 
+  // Permanent delete session from DB state
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
   const fetchDetail = async (id: string) => {
     setLoading(true);
     setError('');
@@ -62,12 +66,14 @@ export function SessionDetailModal({
       setResetSuccess(false);
       setConfirmResetOpen(false);
       setResetReason('');
+      setConfirmDeleteOpen(false);
       return;
     }
     setUnlockedSuccess(false);
     setResetSuccess(false);
     setConfirmResetOpen(false);
     setResetReason('');
+    setConfirmDeleteOpen(false);
     void fetchDetail(sessionId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
@@ -153,6 +159,35 @@ export function SessionDetailModal({
       setError(err instanceof ApiError ? err.message : 'Gagal mereset ujian peserta.');
     } finally {
       setResetting(false);
+    }
+  }
+
+  async function handleDeleteSession() {
+    if (!sessionId || deleting) return;
+    setDeleting(true);
+    setError('');
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        sheet_sync?: { configured: boolean; synced: boolean; message: string };
+      }>(`/api/sessions/${sessionId}`, {
+        method: 'DELETE',
+        token: authToken,
+      });
+      const syncNote =
+        res.sheet_sync?.configured && res.sheet_sync?.synced
+          ? ' dan Google Sheet diperbarui.'
+          : '.';
+      onNotify(
+        'warning',
+        `Sesi ujian ${detail?.student?.nama || 'peserta'} berhasil dihapus permanen dari database${syncNote}`
+      );
+      setConfirmDeleteOpen(false);
+      onClose();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Gagal menghapus sesi peserta dari database.');
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -421,6 +456,60 @@ export function SessionDetailModal({
                   </button>
                 </div>
               )}
+
+              {/* Permanent Delete Exam Session from Database Box */}
+              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+                  <div className="space-y-1 flex-1">
+                    <div className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                      <Trash2 className="w-4 h-4 text-red-600" />
+                      Hapus Data Sesi Ujian dari Database
+                    </div>
+                    <p className="text-xs text-slate-600 leading-relaxed">
+                      Menghapus permanen rekaman sesi ujian peserta ini beserta log pelanggarannya dari database
+                      lokal &amp; Google Sheet. Siswa akan kembali berstatus <strong>Belum Login</strong>.
+                    </p>
+                  </div>
+                  {!confirmDeleteOpen && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteOpen(true)}
+                      disabled={deleting}
+                      className="min-h-[42px] px-4 py-2 rounded-lg bg-white hover:bg-red-50 text-red-700 border border-red-300 text-xs font-bold transition-colors whitespace-nowrap shrink-0 inline-flex items-center justify-center gap-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      HAPUS DARI DATABASE
+                    </button>
+                  )}
+                </div>
+
+                {confirmDeleteOpen && (
+                  <div className="pt-3 border-t border-red-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <p className="text-xs text-red-800 font-medium">
+                      Yakin menghapus permanen sesi <strong>{detail.student?.nama}</strong> dari database?
+                    </p>
+                    <div className="flex items-center justify-end gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteOpen(false)}
+                        disabled={deleting}
+                        className="min-h-[38px] px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors"
+                      >
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDeleteSession}
+                        disabled={deleting}
+                        className="min-h-[38px] px-4 py-1.5 rounded-lg bg-red-700 hover:bg-red-800 disabled:opacity-50 text-white text-xs font-bold transition-colors inline-flex items-center gap-1.5"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        {deleting ? 'Menghapus...' : 'Ya, Hapus Permanen'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
 
               {/* Violations List */}
               <div className="space-y-2.5">

@@ -322,7 +322,7 @@ async function createAppServer() {
     store.refreshExpiredTokens();
     const { nis, token_code, exam_id: requestedExamId } = req.body ?? {};
     const cleanNis = String(nis ?? '').trim();
-    const cleanCode = String(token_code ?? '').trim().toUpperCase();
+    const cleanCode = String(token_code ?? '').trim().toUpperCase().replace(/\s+/g, '');
     const cleanRequestedExamId = String(requestedExamId ?? '').trim();
 
     if (!cleanNis || !cleanCode) {
@@ -330,7 +330,9 @@ async function createAppServer() {
     }
 
     const state = store.getState();
-    const student = state.students.find((s) => s.nis === cleanNis);
+    const student = state.students.find(
+      (s) => String(s.nis ?? '').trim().toUpperCase() === cleanNis.toUpperCase()
+    );
     if (!student) {
       return res.status(404).json({ error: 'NIS tidak terdaftar dalam Master Data Siswa SMK Negeri 1 Jember.' });
     }
@@ -338,7 +340,14 @@ async function createAppServer() {
       return res.status(403).json({ error: 'Status siswa tidak aktif. Hubungi panitia/admin ujian.' });
     }
 
-    const token = state.tokens.find((t) => t.code.toUpperCase() === cleanCode);
+    const matchingTokens = state.tokens.filter(
+      (t) => String(t.code ?? '').trim().toUpperCase().replace(/\s+/g, '') === cleanCode
+    );
+    const token =
+      matchingTokens.find((t) => t.status === 'ACTIVE') ||
+      matchingTokens.find((t) => t.status === 'USED' && t.used_by_student_id === student.id) ||
+      matchingTokens.find((t) => t.status === 'USED') ||
+      matchingTokens[0];
     if (!token) {
       return res.status(404).json({ error: 'Token tidak dikenali. Periksa kembali penulisan token.' });
     }
@@ -481,8 +490,42 @@ async function createAppServer() {
           recordTokenUse();
         }
         session.current_token_id = token.id;
-        session.last_activity = 'Peserta tersambung kembali ke halaman ujian';
-        session.last_activity_at = nowIso;
+
+        // Detect genuine exit & re-enter of an already-started exam session (e.g. force-closing browser on HP and logging back in)
+        const wasAlreadyActive = session.status === 'ACTIVE' || session.status === 'WARNING';
+        const justUnlockedByStaff = session.last_activity.startsWith('Kunci dibuka');
+        const startedLongEnough =
+          Boolean(session.started_at) && Date.now() - new Date(session.started_at!).getTime() > 20000;
+        const recentViolationExists = state.violations.some(
+          (v) =>
+            v.session_id === session!.session_id &&
+            Date.now() - new Date(v.created_at).getTime() < 20000
+        );
+
+        if (wasAlreadyActive && !justUnlockedByStaff && startedLongEnough && !recentViolationExists) {
+          const reentryResult = store.recordViolation(
+            session.session_id,
+            'attempt_leave_page',
+            'Peserta keluar dari halaman ujian lalu masuk kembali (keluar-masuk ujian)'
+          );
+          broadcastDashboardUpdate('student:violation', {
+            severity: reentryResult.locked ? 'danger' : 'warning',
+            message: reentryResult.locked
+              ? `TERKUNCI: ${student.nama} (${student.kelas}) keluar-masuk ujian (pelanggaran 3/3).`
+              : `PERINGATAN ${reentryResult.warning_level}: ${student.nama} keluar-masuk halaman ujian.`,
+          });
+          if (reentryResult.locked) {
+            return res.status(423).json({
+              error:
+                'Ujian Anda TERKUNCI (pelanggaran 3/3) karena terdeteksi keluar-masuk halaman ujian. Minta petugas untuk membuka kunci.',
+              locked: true,
+            });
+          }
+          session = state.exam_sessions.find((s) => s.session_id === session!.session_id)!;
+        } else {
+          session.last_activity = 'Peserta tersambung kembali ke halaman ujian';
+          session.last_activity_at = nowIso;
+        }
       }
     } else {
       recordTokenUse();
@@ -637,7 +680,7 @@ async function createAppServer() {
   app.post('/api/student/unlock-resume', requireStudent, (req: AuthRequest, res) => {
     store.refreshExpiredTokens();
     const { token_code } = req.body ?? {};
-    const cleanCode = String(token_code ?? '').trim().toUpperCase();
+    const cleanCode = String(token_code ?? '').trim().toUpperCase().replace(/\s+/g, '');
     if (!cleanCode) {
       return res.status(400).json({ error: 'Masukkan TOKEN BARU yang diberikan oleh pengawas.' });
     }
@@ -648,7 +691,13 @@ async function createAppServer() {
     );
     if (!session) return res.status(404).json({ error: 'Sesi tidak ditemukan.' });
 
-    const token = state.tokens.find((t) => t.code.toUpperCase() === cleanCode);
+    const unlockMatches = state.tokens.filter(
+      (t) => String(t.code ?? '').trim().toUpperCase().replace(/\s+/g, '') === cleanCode
+    );
+    const token =
+      unlockMatches.find((t) => t.status === 'ACTIVE' && t.is_unlock_token) ||
+      unlockMatches.find((t) => t.status === 'ACTIVE') ||
+      unlockMatches[0];
     if (!token) return res.status(404).json({ error: 'Token baru tidak ditemukan.' });
     if (token.status !== 'ACTIVE') {
       return res.status(403).json({ error: 'Token ini sudah digunakan, dibatalkan, atau kedaluwarsa.' });
@@ -1007,6 +1056,122 @@ async function createAppServer() {
     res.json({ reset_count: resetSessions.length, skipped });
   });
 
+  app.delete('/api/sessions/:sessionId', requireStaff(['ADMIN', 'PENGAWAS']), async (req: AuthRequest, res) => {
+    const state = store.getState();
+    const existing = state.exam_sessions.find((s) => s.session_id === req.params.sessionId);
+    if (!existing) return res.status(404).json({ error: 'Sesi peserta tidak ditemukan di database.' });
+
+    const student = state.students.find((s) => s.id === existing.student_id);
+    if (
+      req.staff?.role === 'PENGAWAS' &&
+      req.staff.assigned_classes.length > 0 &&
+      student &&
+      !req.staff.assigned_classes.includes(student.kelas)
+    ) {
+      return res.status(403).json({ error: 'Anda tidak berwenang menghapus sesi peserta di luar kelas pengawasan.' });
+    }
+
+    try {
+      const removed = store.deleteSession(existing.session_id, req.staff!, true);
+
+      notifyStudentSession(removed.sessionId, {
+        type: 'student:session_deleted',
+        message: `Sesi ujian Anda pada ${removed.examName} telah dihapus oleh ${req.staff!.full_name}. Silakan hubungi pengawas bila perlu masuk kembali.`,
+      });
+
+      broadcastDashboardUpdate('session:deleted', {
+        severity: 'warning',
+        message: `${req.staff!.full_name} menghapus sesi ujian ${removed.studentName} (${removed.studentNis}) dari database.`,
+      });
+
+      const sheetSync = await sheetSyncService.pushNow(
+        `${req.staff!.full_name} (Hapus Sesi ${removed.studentNis})`
+      );
+
+      res.json({
+        ok: true,
+        deleted: removed,
+        sheet_sync: {
+          configured: sheetSync.configured,
+          synced: sheetSync.ok,
+          message: sheetSync.message,
+        },
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Gagal menghapus sesi peserta.' });
+    }
+  });
+
+  app.post('/api/sessions/delete-bulk', requireStaff(['ADMIN', 'PENGAWAS']), async (req: AuthRequest, res) => {
+    const { session_ids } = req.body ?? {};
+    if (!Array.isArray(session_ids) || session_ids.length === 0) {
+      return res.status(400).json({ error: 'Pilih minimal satu sesi peserta untuk dihapus.' });
+    }
+
+    const state = store.getState();
+    const uniqueIds = Array.from(new Set(session_ids.map((id) => String(id).trim()).filter(Boolean))).slice(0, 500);
+    const deletedSessions: Array<{ sessionId: string; studentName: string; examName: string }> = [];
+    let skipped = 0;
+
+    for (const sid of uniqueIds) {
+      const existing = state.exam_sessions.find((s) => s.session_id === sid);
+      if (!existing) {
+        skipped += 1;
+        continue;
+      }
+      const student = state.students.find((s) => s.id === existing.student_id);
+      if (
+        req.staff?.role === 'PENGAWAS' &&
+        req.staff.assigned_classes.length > 0 &&
+        student &&
+        !req.staff.assigned_classes.includes(student.kelas)
+      ) {
+        skipped += 1;
+        continue;
+      }
+
+      try {
+        const removed = store.deleteSession(existing.session_id, req.staff!, false);
+        deletedSessions.push({
+          sessionId: removed.sessionId,
+          studentName: removed.studentName,
+          examName: removed.examName,
+        });
+        notifyStudentSession(removed.sessionId, {
+          type: 'student:session_deleted',
+          message: `Sesi ujian Anda pada ${removed.examName} telah dihapus oleh ${req.staff!.full_name}.`,
+        });
+      } catch {
+        skipped += 1;
+      }
+    }
+
+    if (deletedSessions.length === 0) {
+      return res.status(400).json({ error: 'Tidak ada sesi peserta yang dapat dihapus.' });
+    }
+
+    store.save(false);
+    broadcastDashboardUpdate('session:deleted_bulk', {
+      severity: 'warning',
+      message: `${req.staff!.full_name} menghapus ${deletedSessions.length} sesi peserta dari database.`,
+    });
+
+    const sheetSync = await sheetSyncService.pushNow(
+      `${req.staff!.full_name} (Hapus ${deletedSessions.length} Sesi)`
+    );
+
+    res.json({
+      ok: true,
+      deleted_count: deletedSessions.length,
+      skipped,
+      sheet_sync: {
+        configured: sheetSync.configured,
+        synced: sheetSync.ok,
+        message: sheetSync.message,
+      },
+    });
+  });
+
   app.post('/api/tokens/generate', requireStaff(['ADMIN', 'PENGAWAS']), (req: AuthRequest, res) => {
     const {
       scope_type: rawScopeType,
@@ -1056,26 +1221,21 @@ async function createAppServer() {
       targetStudentId = stu.id;
     }
 
-    const prefix = isUnlock
-      ? 'UNLK'
-      : usageMode === 'MULTI_STUDENT'
-      ? scopeType === 'ALL_EXAMS'
-        ? 'UMUM'
-        : scopeType === 'SUBJECT'
-        ? 'MPL'
-        : 'UJN'
-      : scopeType === 'ALL_EXAMS'
-      ? 'ALL'
-      : scopeType === 'SUBJECT'
-      ? 'MPLS'
-      : 'SMS';
-
     const totalToCreate = usageMode === 'MULTI_STUDENT' ? 1 : targetStudentId ? 1 : qty;
     const created = [];
     for (let i = 0; i < totalToCreate; i++) {
-      let code = generateUniqueTokenCode(prefix);
-      while (state.tokens.some((t) => t.code === code)) {
-        code = generateUniqueTokenCode(prefix);
+      let code = generateUniqueTokenCode();
+      let attempts = 0;
+      while (
+        attempts < 2000 &&
+        state.tokens.some(
+          (t) =>
+            t.code === code &&
+            (attempts < 500 || t.status === 'ACTIVE' || t.status === 'USED')
+        )
+      ) {
+        code = generateUniqueTokenCode();
+        attempts += 1;
       }
       const record = {
         id: `tok-${crypto.randomUUID().slice(0, 8)}`,
@@ -1165,6 +1325,26 @@ async function createAppServer() {
     res.json({ token });
   });
 
+  app.delete('/api/tokens/:id', requireStaff(['ADMIN', 'PENGAWAS']), async (req: AuthRequest, res) => {
+    try {
+      const removed = store.deleteToken(req.params.id, req.staff!);
+      broadcastDashboardUpdate('token:deleted');
+      const sheetSync = await sheetSyncService.pushNow(
+        `${req.staff!.full_name} (Hapus Token ${removed.code})`
+      );
+      res.json({
+        ok: true,
+        sheet_sync: {
+          configured: sheetSync.configured,
+          synced: sheetSync.ok,
+          message: sheetSync.message,
+        },
+      });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Token tidak ditemukan.' });
+    }
+  });
+
   app.post('/api/exams', requireStaff(['ADMIN', 'PENGAWAS']), (req: AuthRequest, res) => {
     const { nama_ujian, mata_pelajaran, kelas, tanggal, jam_mulai, jam_selesai, durasi, google_form_url, status } =
       req.body ?? {};
@@ -1232,15 +1412,31 @@ async function createAppServer() {
     res.json({ exam });
   });
 
-  app.delete('/api/exams/:id', requireStaff(['ADMIN']), (req: AuthRequest, res) => {
-    const state = store.getState();
-    const idx = state.exams.findIndex((e) => e.id === req.params.id);
-    if (idx === -1) return res.status(404).json({ error: 'Jadwal ujian tidak ditemukan.' });
-    const [removed] = state.exams.splice(idx, 1);
-    store.addAudit('exam_upsert', req.staff!.full_name, req.staff!.role, removed.id, `Menghapus jadwal ujian "${removed.nama_ujian}"`);
-    store.save();
-    broadcastDashboardUpdate('exam:deleted');
-    res.json({ ok: true });
+  app.delete('/api/exams/:id', requireStaff(['ADMIN']), async (req: AuthRequest, res) => {
+    try {
+      const { removed, removedSessionIds } = store.deleteExamCascade(req.params.id, req.staff!);
+      for (const sid of removedSessionIds) {
+        notifyStudentSession(sid, {
+          type: 'student:session_deleted',
+          message: `Jadwal ujian "${removed.nama_ujian}" telah dihapus oleh ${req.staff!.full_name}.`,
+        });
+      }
+      broadcastDashboardUpdate('exam:deleted');
+      const sheetSync = await sheetSyncService.pushNow(
+        `${req.staff!.full_name} (Hapus Ujian ${removed.nama_ujian})`
+      );
+      res.json({
+        ok: true,
+        removed_sessions: removedSessionIds.length,
+        sheet_sync: {
+          configured: sheetSync.configured,
+          synced: sheetSync.ok,
+          message: sheetSync.message,
+        },
+      });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Jadwal ujian tidak ditemukan.' });
+    }
   });
 
   // =========================================================================
@@ -1269,6 +1465,7 @@ async function createAppServer() {
       updated_at: new Date().toISOString(),
     };
     state.students.unshift(student);
+    store.clearDeletion('students', student.nis);
     store.addAudit('student_upsert', req.staff!.full_name, req.staff!.role, student.id, `Menambahkan siswa ${student.nama} (${student.nis})`);
     store.save();
 
@@ -1313,6 +1510,7 @@ async function createAppServer() {
           status,
           updated_at: nowIso,
         });
+        store.clearDeletion('students', nis);
         inserted++;
       }
     }
@@ -1355,15 +1553,31 @@ async function createAppServer() {
     res.json({ student });
   });
 
-  app.delete('/api/students/:id', requireStaff(['ADMIN']), (req: AuthRequest, res) => {
-    const state = store.getState();
-    const idx = state.students.findIndex((s) => s.id === req.params.id);
-    if (idx === -1) return res.status(404).json({ error: 'Siswa tidak ditemukan.' });
-    const [removed] = state.students.splice(idx, 1);
-    store.addAudit('student_upsert', req.staff!.full_name, req.staff!.role, removed.id, `Menghapus siswa ${removed.nama} (${removed.nis})`);
-    store.save();
-    broadcastDashboardUpdate('student:deleted');
-    res.json({ ok: true });
+  app.delete('/api/students/:id', requireStaff(['ADMIN']), async (req: AuthRequest, res) => {
+    try {
+      const { removed, removedSessionIds } = store.deleteStudentCascade(req.params.id, req.staff!);
+      for (const sid of removedSessionIds) {
+        notifyStudentSession(sid, {
+          type: 'student:session_deleted',
+          message: `Data peserta Anda telah dihapus dari database oleh ${req.staff!.full_name}.`,
+        });
+      }
+      broadcastDashboardUpdate('student:deleted');
+      const sheetSync = await sheetSyncService.pushNow(
+        `${req.staff!.full_name} (Hapus Siswa ${removed.nis})`
+      );
+      res.json({
+        ok: true,
+        removed_sessions: removedSessionIds.length,
+        sheet_sync: {
+          configured: sheetSync.configured,
+          synced: sheetSync.ok,
+          message: sheetSync.message,
+        },
+      });
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Siswa tidak ditemukan.' });
+    }
   });
 
   // =========================================================================
@@ -1389,6 +1603,7 @@ async function createAppServer() {
       updated_at: new Date().toISOString(),
     };
     state.majors.push(major);
+    store.clearDeletion('majors', major.kode);
     store.addAudit('major_upsert', req.staff!.full_name, 'ADMIN', major.id, `Menambahkan jurusan ${major.kode} — ${major.nama_jurusan}`);
     store.save(true);
     broadcastDashboardUpdate('major:created');
@@ -1425,6 +1640,7 @@ async function createAppServer() {
           status,
           updated_at: nowIso,
         });
+        store.clearDeletion('majors', kode);
         inserted++;
       }
     }
@@ -1458,15 +1674,27 @@ async function createAppServer() {
     res.json({ major });
   });
 
-  app.delete('/api/majors/:id', requireStaff(['ADMIN']), (req: AuthRequest, res) => {
+  app.delete('/api/majors/:id', requireStaff(['ADMIN']), async (req: AuthRequest, res) => {
     const state = store.getState();
     const idx = state.majors.findIndex((m) => m.id === req.params.id);
     if (idx === -1) return res.status(404).json({ error: 'Data jurusan tidak ditemukan.' });
     const [removed] = state.majors.splice(idx, 1);
+    store.markDeletion('majors', removed.id);
+    store.markDeletion('majors', removed.kode);
     store.addAudit('major_upsert', req.staff!.full_name, 'ADMIN', removed.id, `Menghapus jurusan ${removed.kode} — ${removed.nama_jurusan}`);
-    store.save(true);
+    store.save(false);
     broadcastDashboardUpdate('major:deleted');
-    res.json({ ok: true });
+    const sheetSync = await sheetSyncService.pushNow(
+      `${req.staff!.full_name} (Hapus Jurusan ${removed.kode})`
+    );
+    res.json({
+      ok: true,
+      sheet_sync: {
+        configured: sheetSync.configured,
+        synced: sheetSync.ok,
+        message: sheetSync.message,
+      },
+    });
   });
 
   app.get('/api/admin/staff', requireStaff(['ADMIN']), (_req, res) => {
@@ -1508,6 +1736,7 @@ async function createAppServer() {
       created_at: new Date().toISOString(),
     };
     state.staff_users.push(newStaff);
+    store.clearDeletion('staff_users', newStaff.username);
     store.addAudit('staff_upsert', req.staff!.full_name, 'ADMIN', newStaff.id, `Menambahkan akun ${newStaff.role} (${newStaff.username})`);
     store.save(false);
 
@@ -1608,6 +1837,8 @@ async function createAppServer() {
     }
 
     state.staff_users.splice(idx, 1);
+    store.markDeletion('staff_users', target.id);
+    store.markDeletion('staff_users', target.username);
     store.addAudit(
       'staff_delete',
       req.staff!.full_name,
@@ -1617,7 +1848,7 @@ async function createAppServer() {
     );
     store.save(false);
 
-    const sheetSync = await sheetSyncService.pushStaffUsers(`${req.staff!.full_name} (Hapus Akun ${target.username})`);
+    const sheetSync = await sheetSyncService.pushNow(`${req.staff!.full_name} (Hapus Akun ${target.username})`);
     broadcastDashboardUpdate('staff:deleted');
     res.json({
       ok: true,

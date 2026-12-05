@@ -36,8 +36,8 @@ var SHEET_SCHEMAS = {
   majors: ['id', 'kode', 'nama_jurusan', 'status', 'updated_at'],
   students: ['id', 'nis', 'nama', 'kelas', 'jurusan', 'status', 'updated_at'],
   exams: ['id', 'nama_ujian', 'mata_pelajaran', 'kelas', 'tanggal', 'jam_mulai', 'jam_selesai', 'durasi', 'google_form_url', 'status', 'created_at', 'updated_at'],
-  exam_sessions: ['session_id', 'exam_id', 'student_id', 'started_at', 'ended_at', 'status', 'violation_count', 'current_token_id', 'last_activity', 'last_activity_at', 'unlocked_count', 'is_fullscreen'],
-  tokens: ['id', 'code', 'scope_type', 'exam_id', 'target_subject', 'student_id', 'used_by_student_id', 'status', 'is_unlock_token', 'expires_at', 'issued_by', 'issued_by_role', 'issued_at', 'invalidated_at'],
+  exam_sessions: ['session_id', 'exam_id', 'student_id', 'student_nis', 'student_nama', 'student_kelas', 'exam_nama', 'started_at', 'ended_at', 'status', 'violation_count', 'current_token_id', 'last_activity', 'last_activity_at', 'unlocked_count', 'remidi_count', 'is_fullscreen'],
+  tokens: ['id', 'code', 'scope_type', 'usage_mode', 'usage_count', 'exam_id', 'target_subject', 'student_id', 'used_by_student_id', 'status', 'is_unlock_token', 'expires_at', 'issued_by', 'issued_by_role', 'issued_at', 'invalidated_at'],
   violations: ['id', 'session_id', 'exam_id', 'student_id', 'event_type', 'detail', 'violation_number', 'resulting_status', 'created_at'],
   activity_logs: ['id', 'session_id', 'exam_id', 'student_id', 'actor_name', 'actor_role', 'activity', 'created_at'],
   audit_logs: ['id', 'action', 'actor_name', 'actor_role', 'target_id', 'summary', 'created_at']

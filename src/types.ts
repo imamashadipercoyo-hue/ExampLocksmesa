@@ -47,6 +47,8 @@ export type AuditAction =
   | 'revoke_token'
   | 'unlock'
   | 'reset_ujian'
+  | 'delete_session'
+  | 'delete_token'
   | 'token_baru'
   | 'selesai_ujian'
   | 'student_upsert'

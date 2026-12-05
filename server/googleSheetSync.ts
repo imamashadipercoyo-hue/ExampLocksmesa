@@ -45,8 +45,9 @@ export class GoogleSheetSyncService {
       if (cfg.web_app_url && cfg.auto_sync_enabled && cfg.auto_push_on_change) {
         if (this.pushDebounceTimer) clearTimeout(this.pushDebounceTimer);
         this.pushDebounceTimer = setTimeout(() => {
+          this.pushDebounceTimer = null;
           void this.pushAll('Auto-Sync (Perubahan Data)');
-        }, 2500);
+        }, 1000);
       }
     });
   }
@@ -86,7 +87,50 @@ export class GoogleSheetSyncService {
     return !this.isSyncing;
   }
 
+  /**
+   * Immediately flushes all 9 tables to Google Sheets (used on deletes & critical updates
+   * so deletions are persisted in both local DB and Google Sheets without delay).
+   */
+  public async pushNow(
+    triggeredBy: string
+  ): Promise<{ ok: boolean; configured: boolean; message: string; records: number }> {
+    const cfg = store.getState().sheet_sync;
+    if (!cfg.web_app_url) {
+      return {
+        ok: false,
+        configured: false,
+        message: 'URL Google Apps Script belum dikonfigurasi.',
+        records: 0,
+      };
+    }
+    if (this.pushDebounceTimer) {
+      clearTimeout(this.pushDebounceTimer);
+      this.pushDebounceTimer = null;
+    }
+    const idle = await this.waitForIdle(15000);
+    if (!idle) {
+      this.pendingFullPush = triggeredBy;
+      return {
+        ok: false,
+        configured: true,
+        message: 'Sinkronisasi lain sedang berjalan; penghapusan dijadwalkan ulang otomatis.',
+        records: 0,
+      };
+    }
+    const result = await this.pushAll(triggeredBy);
+    return { ...result, configured: true };
+  }
+
   public async syncBidirectional(triggeredBy: string) {
+    // CRITICAL: If local database has unpushed updates or deletions, ALWAYS push first
+    // so Google Sheets never resurrects deleted rows or overwrites fresh local changes.
+    if (store.hasPendingPush()) {
+      const pushed = await this.pushAll(`${triggeredBy} (Push Perubahan Lokal)`);
+      if (!pushed.ok) {
+        // Abort pull while deletions/updates are still unpushed so nothing gets resurrected
+        return;
+      }
+    }
     await this.pullMasterData(triggeredBy);
     await this.pushAll(triggeredBy);
   }
@@ -237,6 +281,20 @@ export class GoogleSheetSyncService {
     const nowIso = new Date().toISOString();
     try {
       const sanitizedStaffUsers = this.buildStaffSheetRows();
+      const studentMap = new Map(state.students.map((s) => [s.id, s]));
+      const examMap = new Map(state.exams.map((e) => [e.id, e]));
+      const enrichedExamSessions = state.exam_sessions.map((s) => {
+        const stu = studentMap.get(s.student_id);
+        const exm = examMap.get(s.exam_id);
+        return {
+          ...s,
+          student_nis: stu?.nis || '',
+          student_nama: stu?.nama || '',
+          student_kelas: stu?.kelas || '',
+          exam_nama: exm?.nama_ujian || '',
+          remidi_count: s.remidi_count || 0,
+        };
+      });
 
       const payload = {
         action: 'push',
@@ -246,7 +304,7 @@ export class GoogleSheetSyncService {
           majors: state.majors,
           students: state.students,
           exams: state.exams,
-          exam_sessions: state.exam_sessions,
+          exam_sessions: enrichedExamSessions,
           tokens: state.tokens,
           violations: state.violations,
           activity_logs: state.activity_logs.slice(0, 200),
@@ -311,7 +369,12 @@ export class GoogleSheetSyncService {
       store.addAudit('sheet_sync_push', triggeredBy, 'ADMIN', null, cfg.last_sync_message, {
         records: totalRecords,
       });
-      store.save(false);
+      // Only clear pending push & deletion tombstones after Google Sheets confirms the write
+      if (!this.pendingFullPush) {
+        store.clearPendingSyncState();
+      } else {
+        store.save(false);
+      }
       this.onAfterSync?.();
 
       return { ok: true, message: cfg.last_sync_message, records: totalRecords };
@@ -402,7 +465,14 @@ export class GoogleSheetSyncService {
       for (const row of incomingMajors) {
         const kode = String(row.kode ?? '').trim().toUpperCase();
         const namaJurusan = String(row.nama_jurusan ?? '').trim();
+        const rowId = String(row.id ?? '').trim();
         if (!kode || !namaJurusan) continue;
+        if (
+          (rowId && store.isPendingDeletion('majors', rowId)) ||
+          store.isPendingDeletion('majors', kode)
+        ) {
+          continue;
+        }
         const rawStatus = String(row.status ?? 'AKTIF').trim().toUpperCase();
         const status: Student['status'] = rawStatus === 'NONAKTIF' ? 'NONAKTIF' : 'AKTIF';
 
@@ -427,7 +497,14 @@ export class GoogleSheetSyncService {
       for (const row of incomingStudents) {
         const nis = String(row.nis ?? '').trim();
         const nama = String(row.nama ?? '').trim();
+        const rowId = String(row.id ?? '').trim();
         if (!nis || !nama) continue;
+        if (
+          (rowId && store.isPendingDeletion('students', rowId)) ||
+          store.isPendingDeletion('students', nis)
+        ) {
+          continue;
+        }
 
         const kelas = String(row.kelas ?? 'XII').trim();
         const jurusan = String(row.jurusan ?? '-').trim();
@@ -464,6 +541,7 @@ export class GoogleSheetSyncService {
         if (!urlCheck.valid) continue;
 
         const id = String(row.id || '').trim();
+        if (id && store.isPendingDeletion('exams', id)) continue;
         const existing = id
           ? state.exams.find((e) => e.id === id)
           : state.exams.find((e) => e.nama_ujian === namaUjian);
@@ -505,7 +583,14 @@ export class GoogleSheetSyncService {
       for (const row of incomingStaff) {
         const username = String(row.username ?? '').trim().toLowerCase();
         const fullName = String(row.full_name ?? row.nama_lengkap ?? row.nama ?? '').trim();
+        const rowId = String(row.id ?? '').trim();
         if (!username || !fullName || !/^[a-z0-9._-]{3,40}$/.test(username)) continue;
+        if (
+          (rowId && store.isPendingDeletion('staff_users', rowId)) ||
+          store.isPendingDeletion('staff_users', username)
+        ) {
+          continue;
+        }
 
         const rawRole = String(row.role ?? row.peran ?? 'PENGAWAS').trim().toUpperCase();
         const role: 'ADMIN' | 'PENGAWAS' = rawRole === 'ADMIN' ? 'ADMIN' : 'PENGAWAS';
